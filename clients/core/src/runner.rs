@@ -30,6 +30,11 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Keep running after connecting to handle incoming voice/MCP tasks until
+    /// Esc twice, Ctrl-C, disconnect, or `--seconds` expires.
+    pub listen: bool,
+    /// Explicit opt-in required to use `--mode drive`.
+    pub allow_drive: bool,
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
@@ -43,8 +48,11 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        listen: false,
+        allow_drive: false,
         yes: false,
     };
+    let mut seconds_set = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -53,23 +61,23 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--seconds" => {
+                a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?;
+                seconds_set = true;
+            }
             "--fake" => a.fake = true,
+            "--listen" => a.listen = true,
+            "--allow-drive" => a.allow_drive = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.listen && !seconds_set {
+        a.seconds = 0;
+    }
+    if a.mode == Mode::Drive && !a.allow_drive {
+        return Err("drive mode controls your pointer and keyboard: add --allow-drive to confirm".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -82,7 +90,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -206,15 +214,25 @@ pub fn run_with_output(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
-    if a.text.is_some() && a.seconds == 0 {
+    if !a.listen && a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let active_run = a.text.is_some() || a.listen;
     let mut cfg = ClientConfig::new(client_name);
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive && active_run {
+        if !a.allow_drive {
+            return Err("drive mode controls your pointer and keyboard: add --allow-drive to confirm".into());
+        }
+        if let Some(gate) = &mut hooks.consent {
+            gate.confirm_drive(&mut output)?;
+        }
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -244,14 +262,14 @@ pub fn run_with_output(
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
     output(disclosure::line(&created, &disclosure::env_base_url));
-    // No request, no frame: a bare launch (the Linux menu entry, the Windows
-    // Start menu check) only checks the connection and sends no frame. The
-    // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    // No request and no --listen: a bare launch (the Linux menu entry, the
+    // Windows Start menu check) only checks the connection and sends no frame.
+    // The binaries give such a run the fake backends, so no screen backend
+    // (on Wayland, the screen-share dialog) is even opened.
+    if !active_run {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
@@ -268,8 +286,22 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
+    if let Some(text) = &a.text {
+        c.send_text(text)?;
+    }
     let start = Instant::now();
+    if a.listen {
+        let budget = (a.seconds > 0).then(|| Duration::from_secs(a.seconds));
+        let outcome = listen_loop(&mut c, budget, a.text.is_some(), || start.elapsed(), &mut output);
+        let released = c.release_input();
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+        }
+        if !released.is_empty() {
+            output(format!("released: {}", released.join(", ")));
+        }
+        return outcome;
+    }
     let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
@@ -368,6 +400,126 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+fn flush_live_output<T: Transport>(
+    c: &mut Client<T>,
+    results_seen: &mut usize,
+    said_seen: &mut usize,
+    refusals_seen: &mut usize,
+    output: &mut dyn FnMut(String),
+) {
+    for r in &c.results[*results_seen..] {
+        output(format!(
+            "{} ok={} {}",
+            r.cmd_id,
+            r.ok,
+            r.error.as_deref().unwrap_or_default()
+        ));
+    }
+    *results_seen = c.results.len();
+    for s in &c.said[*said_seen..] {
+        output(format!("say: {s}"));
+    }
+    *said_seen = c.said.len();
+    let hints: Vec<String> = c.refusal_hints().skip(*refusals_seen).collect();
+    *refusals_seen += hints.len();
+    for hint in hints {
+        output(hint);
+    }
+    for line in log_lines("log", c.log.drain(..)) {
+        output(line);
+    }
+}
+
+/// Persistent session loop for voice/MCP tasks: refreshes frames at 1 Hz while
+/// a task is active and 0.33 Hz while idle, releases held input on task end,
+/// and exits cleanly on Esc twice or when `budget` expires.
+fn listen_loop<T: Transport>(
+    c: &mut Client<T>,
+    budget: Option<Duration>,
+    initial_task: bool,
+    mut elapsed: impl FnMut() -> Duration,
+    output: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    output("listening for voice/MCP tasks (stop: Esc twice or Ctrl-C)".into());
+    let mut task_active = initial_task;
+    let mut last_frame = Duration::ZERO;
+    let mut results_seen = 0usize;
+    let mut said_seen = 0usize;
+    let mut refusals_seen = 0usize;
+    loop {
+        if let Some(b) = budget
+            && elapsed() >= b
+        {
+            break;
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            flush_live_output(c, &mut results_seen, &mut said_seen, &mut refusals_seen, output);
+            return Ok(());
+        }
+        let poll_timeout = match budget {
+            Some(b) => {
+                let remaining = b.saturating_sub(elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                remaining.min(Duration::from_millis(100))
+            }
+            None => Duration::from_millis(100),
+        };
+        let event = c.pump(poll_timeout)?;
+        if c.stopped() {
+            flush_live_output(c, &mut results_seen, &mut said_seen, &mut refusals_seen, output);
+            return Ok(());
+        }
+        match event {
+            Some(BrainEvent::TaskUpdated(t)) => {
+                if t.title.is_empty() {
+                    output(format!("task #{}: {}", t.task_id, t.state));
+                } else {
+                    output(format!("task #{}: {} ({})", t.task_id, t.state, t.title));
+                }
+                match t.state.as_str() {
+                    "active" => {
+                        task_active = true;
+                        c.capture_once()?;
+                        for line in log_lines("capture", c.log.drain(..)) {
+                            output(line);
+                        }
+                        last_frame = elapsed();
+                    }
+                    "done" | "stopped" => {
+                        let rel = c.release_input();
+                        if !rel.is_empty() {
+                            output(format!("released: {}", rel.join(", ")));
+                        }
+                        task_active = false;
+                    }
+                    _ => {}
+                }
+            }
+            Some(BrainEvent::Commands(_)) => task_active = true,
+            Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => {
+                task_active = false;
+            }
+            _ => {}
+        }
+        flush_live_output(c, &mut results_seen, &mut said_seen, &mut refusals_seen, output);
+        let now = elapsed();
+        let interval = if task_active {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(3)
+        };
+        if now.saturating_sub(last_frame) >= interval {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
+    flush_live_output(c, &mut results_seen, &mut said_seen, &mut refusals_seen, output);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -777,5 +929,175 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn drive_requires_allow_drive_and_confirmation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+
+        assert!(
+            parse_args(&s(&["--mode", "drive", "--text", "hi"]))
+                .unwrap_err()
+                .contains("--allow-drive")
+        );
+        let a = parse_args(&s(&["--brain", &url, "--mode", "drive", "--allow-drive", "--text", "hi"])).unwrap();
+        assert!(a.allow_drive);
+
+        // Declining (empty Enter or "n") stops BEFORE opening the WebSocket.
+        let path = consent_file("drive-gate");
+        let (hooks, asked) = real_hooks(&path, &[Some("\n")]);
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert!(err.contains("did not type yes"), "{err}");
+        assert_eq!(asked.borrow().len(), 1);
+        assert!(listener.accept().unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
+        drop(listener);
+
+        // Typing "yes" connects and sends `drive_consent: true` in `session.create`.
+        use crate::protocol::{encode, ev};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let brain = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut consent_seen = None;
+            while let Ok(msg) = ws.read() {
+                if let Message::Text(text) = msg {
+                    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    match v["type"].as_str().unwrap_or_default() {
+                        ev::SESSION_CREATE => {
+                            consent_seen = v["data"]["drive_consent"].as_bool();
+                            let reply = encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &anthropic_brain());
+                            ws.send(Message::text(reply)).unwrap();
+                        }
+                        ev::INPUT_TEXT_APPEND => {
+                            let task = serde_json::json!({"task_id": 1, "state": "done", "title": "d"});
+                            let reply = encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task);
+                            ws.send(Message::text(reply)).unwrap();
+                        }
+                        _ => {}
+                    }
+                } else if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+            consent_seen
+        });
+        let a = parse_args(&s(&[
+            "--brain", &url, "--mode", "drive", "--allow-drive", "--text", "hi", "--seconds", "5",
+        ]))
+        .unwrap();
+        let (hooks, _) = real_hooks(&path, &[Some("yes\n"), Some("\n")]);
+        let mut out = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        assert_eq!(brain.join().unwrap(), Some(true));
+        assert!(out.iter().any(|l| l.starts_with("drive consent: accepted")), "{out:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn listen_mode_runs_multiple_tasks_and_exits_on_budget() {
+        use crate::protocol::{encode, ev};
+        use tungstenite::Message;
+
+        let a_unbounded = parse_args(&s(&["--fake", "--listen"])).unwrap();
+        assert!(a_unbounded.listen);
+        assert_eq!(a_unbounded.seconds, 0);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let brain = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut frames = 0usize;
+            let mut pushed = false;
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Binary(_) => {
+                        frames += 1;
+                        if !pushed {
+                            pushed = true;
+                            for (idx, (id, state, title)) in [
+                                (1, "active", "first"),
+                                (1, "done", "first"),
+                                (2, "active", "second"),
+                                (2, "done", "second"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let payload = serde_json::json!({"task_id": id, "state": state, "title": title});
+                                ws.send(Message::text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, idx as u64 + 2, &payload)))
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Message::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if v["type"] == ev::SESSION_CREATE {
+                            ws.send(Message::text(encode(
+                                ev::SESSION_CREATED,
+                                Some("s_1"),
+                                0.0,
+                                1,
+                                &anthropic_brain(),
+                            )))
+                            .unwrap();
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            frames
+        });
+
+        let a = parse_args(&s(&["--fake", "--listen", "--brain", &url, "--seconds", "1"])).unwrap();
+        let mut out = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |l| out.push(l)).unwrap();
+        let frames = brain.join().unwrap();
+        assert!(frames >= 3, "initial + 2 active-task captures: {frames}");
+        assert!(out.iter().any(|l| l == "task #1: done (first)"), "{out:?}");
+        assert!(out.iter().any(|l| l == "task #2: done (second)"), "{out:?}");
+    }
+
+    #[test]
+    fn listen_mode_stops_on_esc_twice() {
+        use crate::safety::{UserEvent, UserEventKind};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (url, brain) = stub_brain(anthropic_brain());
+        let a = parse_args(&s(&["--fake", "--listen", "--brain", &url, "--seconds", "10"])).unwrap();
+        let sent = Rc::new(Cell::new(false));
+        let sent_flag = sent.clone();
+        let hooks = RunHooks {
+            user_events: Box::new(move || {
+                if sent_flag.replace(true) {
+                    Vec::new()
+                } else {
+                    vec![
+                        UserEvent {
+                            t: 0.1,
+                            kind: UserEventKind::KeyDown { escape: true },
+                            tag: 0,
+                        },
+                        UserEvent {
+                            t: 0.2,
+                            kind: UserEventKind::KeyDown { escape: true },
+                            tag: 0,
+                        },
+                    ]
+                }
+            }),
+            ..RunHooks::fake()
+        };
+        let mut out = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        assert_eq!(brain.join().unwrap().frames, 1);
+        assert!(out.contains(&"stopped: Esc pressed twice".to_string()), "{out:?}");
     }
 }

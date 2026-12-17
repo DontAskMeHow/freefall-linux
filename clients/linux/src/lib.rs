@@ -71,8 +71,13 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    let drive = if a.mode == Mode::Drive {
+        " Drive mode controls your pointer and keyboard."
+    } else {
+        ""
+    };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends. \
+        "Freefall is sharing {what} with the brain at {} until this run ends.{drive} \
          Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
         a.brain
     )
@@ -192,10 +197,11 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
-    // backend at all (on Wayland that would open the screen-share dialog and
-    // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    // A run without --text and without --listen only checks the connection: it
+    // builds no screen backend at all (on Wayland that would open the
+    // screen-share dialog and a PipeWire stream), so the fake ones stand in
+    // and no frame is sent.
+    let result = if a.fake || (a.text.is_none() && !a.listen) {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {

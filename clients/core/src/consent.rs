@@ -135,6 +135,28 @@ impl Gate {
         output_sharing(&self.sharing, output);
         Ok(())
     }
+
+    /// Per-run confirmation for Drive mode (real pointer and keyboard
+    /// control). Never persisted: the user confirms each Drive run unless
+    /// `--yes` is passed alongside `--allow-drive`.
+    pub fn confirm_drive(&mut self, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        if self.yes {
+            output("drive consent: accepted with --yes (controls pointer and keyboard)".into());
+            return Ok(());
+        }
+        let question = "Drive mode gives Freefall real control of your pointer and keyboard \
+                        (stop anytime: Esc twice on X11, or your Wayland stop shortcut). \
+                        Type yes and Enter to allow Drive mode, or anything else to cancel: ";
+        let answer = (self.ask)(question);
+        match answer.as_deref() {
+            None => Err("drive mode cancelled: confirmation needs a terminal (or pass --allow-drive --yes)".into()),
+            Some(a) if a.trim().eq_ignore_ascii_case("yes") => {
+                output("drive consent: accepted (controls pointer and keyboard)".into());
+                Ok(())
+            }
+            Some(_) => Err("drive mode cancelled: you did not type yes".into()),
+        }
+    }
 }
 
 fn output_sharing(sharing: &Option<String>, output: &mut dyn FnMut(String)) {
@@ -325,6 +347,49 @@ mod tests {
             out,
             ["consent: accepted for OpenAI", "Freefall is sharing your full screen"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn confirm_drive_requires_explicit_yes_or_flag_and_never_persists() {
+        let d = dir("drive");
+        let path = d.join(FILE);
+        let mut out = Vec::new();
+
+        // Empty Enter, "y", "n", or no terminal must all refuse.
+        let (mut g, asked) = gate(&path, false, &[None, Some("\n"), Some("y\n"), Some("n\n")]);
+        assert!(
+            g.confirm_drive(&mut |l| out.push(l))
+                .unwrap_err()
+                .contains("terminal")
+        );
+        for _ in 0..3 {
+            assert!(
+                g.confirm_drive(&mut |l| out.push(l))
+                    .unwrap_err()
+                    .contains("did not type yes")
+            );
+        }
+        assert_eq!(asked.borrow().len(), 4);
+        assert!(out.is_empty());
+        assert!(!path.exists(), "drive consent is never persisted");
+
+        // Exact "yes" (case-insensitive) succeeds, still never persists.
+        let (mut g, asked) = gate(&path, false, &[Some("yes\n"), Some("YES\n")]);
+        g.confirm_drive(&mut |l| out.push(l)).unwrap();
+        g.confirm_drive(&mut |l| out.push(l)).unwrap();
+        assert_eq!(asked.borrow().len(), 2, "asks on every run");
+        assert!(!path.exists());
+
+        // --yes accepts without asking and still writes no file.
+        let (mut g, asked) = gate(&path, true, &[]);
+        g.confirm_drive(&mut |l| out.push(l)).unwrap();
+        assert!(asked.borrow().is_empty());
+        assert!(
+            out.last().unwrap().contains("accepted with --yes"),
+            "{out:?}"
+        );
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
