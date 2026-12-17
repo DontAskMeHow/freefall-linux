@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import functools
 import json
 import os
 import re
@@ -195,7 +196,7 @@ def ownership_issue() -> str | None:
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin or private UPG)."""
     if ownership_issue():
         return False
     try:
@@ -204,7 +205,27 @@ def _safe_owner(path: Path) -> bool:
         return False
     if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002:
         return False
-    return not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS
+    return not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS or _is_private_user_group(st.st_uid, st.st_gid)
+
+
+@functools.lru_cache(maxsize=8)
+def _is_private_user_group(uid: int, gid: int) -> bool:
+    """True when `gid` is this user's own private group (Ubuntu/Debian umask 0002): no other members."""
+    try:
+        import grp
+        import pwd
+    except ImportError:
+        return False
+    if not hasattr(os, "getuid") or uid != os.getuid() or gid != os.getgid():
+        return False
+    try:
+        user_name = pwd.getpwuid(uid).pw_name
+        group = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    if any(member != user_name for member in group.gr_mem):
+        return False
+    return not any(entry.pw_gid == gid and entry.pw_uid != uid for entry in pwd.getpwall())
 
 
 def trusted_executable(path: str | Path) -> str | None:

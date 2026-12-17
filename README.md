@@ -2,43 +2,65 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/freefall-logo-light.png">
-    <img src="assets/freefall-logo-light.png" alt="Freefall" width="320">
+    <img src="assets/freefall-logo-light.png" alt="Freefall Linux" width="320">
   </picture>
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Linux-X11%20%26%20Wayland-blue?logo=linux" alt="Linux X11 and Wayland">
+  <img src="https://img.shields.io/badge/OpenAI%20Skydive-Open%20Source%20Alternative-black" alt="Open-source alternative to OpenAI Skydive">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+<p align="center"><b>Freefall Linux — fork of <a href="https://github.com/walidboulanouar/freefall">walidboulanouar/freefall</a> (MIT).<br>Open-source voice &amp; screen computer-use agent for Linux with remote microphone bridge and local STT.</b></p>
+
+<p align="center">
+  <a href="README.ru.md">Документация на русском (README.ru.md)</a>
+</p>
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+Freefall is a voice and screen agent that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter, ChatGPT/Codex CLI, or a local model via Ollama / vLLM / LM Studio. **Freefall Linux** builds on `walidboulanouar/freefall` (`v0.3.0`, MIT) with a Linux-first workflow:
 
-## Install
+- **Configurable audio source (`--audio-source client | local | remote | off`)** — speak from another machine (such as a laptop browser over an SSH tunnel at `/bridge`) while the brain and Linux screen client run on your desktop/workstation.
+- **On-device speech-to-text** — `parakeet:v3` / `whisper` via ONNX Runtime (`local-stt` extra), keeping your voice on your machine.
+- **Model-agnostic planning + deterministic safety gate** — dry-run by default, confirmations before destructive actions, Esc twice kill-switch.
 
-macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases).
+## Quickstart (Linux + Remote Voice Bridge)
 
-<p>
-  <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
-</p>
+Requires Python 3.12 (for `local-stt` ONNX wheels) or 3.11+ (`uv` recommended) and Rust `1.98.1` (for the `freefall-linux` desktop client).
 
-<p align="center">
-  <sub>Special thanks to</sub><br>
-  <a href="https://looot.ai/?utm_source=freefall&utm_medium=readme&utm_campaign=sponsor&utm_content=readme-top">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/looot-banner-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset="assets/sponsors/looot-banner-light.png">
-      <img src="assets/sponsors/looot-banner-light.png" width="640" alt="looot: Give your agent a wallet. 4,500+ APIs to spend it on. Start with $2 free.">
-    </picture>
-  </a><br>
-  <a href="https://github.com/loootai/looot">Star looot on GitHub</a>
-</p>
+```bash
+git clone https://github.com/DontAskMeHow/freefall-linux && cd freefall-linux
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e '.[dev,local-stt]'
+cargo build --locked --manifest-path clients/Cargo.toml -p freefall-linux
+
+# Optional: download on-device speech model (no API key needed)
+.venv/bin/freefall speech-model install parakeet:v3
+
+# Start the brain with remote browser mic bridge
+export FREEFALL_AUDIO_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+.venv/bin/freefall serve --host 127.0.0.1 --port 8765 --audio-source remote --provider fake:demo --decider local
+```
+
+In a second terminal on the Linux machine (use `--fake --mode dry-run` to test without a real desktop, or omit `--fake` on X11/Wayland):
+
+```bash
+./clients/target/debug/freefall-linux --fake --mode dry-run
+```
+
+On your laptop (forward port 8765 over SSH so `http://localhost:8765` is a secure browser context for `getUserMedia`):
+
+```bash
+ssh -L 8765:127.0.0.1:8765 <your-linux-host> -N
+```
+
+Open `http://localhost:8765/bridge`, paste `FREEFALL_AUDIO_TOKEN` (if set), hold **Hold to Talk** (or enable **Hands-free VAD**), and speak. See [protocol/audio-bridge.md](protocol/audio-bridge.md) and [README.ru.md](README.ru.md).
+
+## Upstream Install (macOS & Source)
 
 One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
 

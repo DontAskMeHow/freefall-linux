@@ -1,0 +1,15 @@
+Freefall Linux (`freefall-linux`)
+Copyright (c) 2026 Freefall contributors
+Fork extensions Copyright (c) 2026 DontAskMeHow
+
+This repository is a fork of walidboulanouar/freefall (v0.3.0, commit 8fc22dd),
+licensed under the MIT License (see LICENSE).
+
+Summary of changes in this fork:
+- Linux-first focus (Wayland/X11 desktop client, systemd user unit, presets).
+- Configurable audio input source (`[audio]` / `--audio-source`: client, local, remote, off).
+- Authenticated `/v1/audio` WebSocket bridge and built-in `/bridge` browser microphone UI
+  for remote voice control (e.g., laptop mic over SSH tunnel to a Linux desktop brain).
+- Local on-device speech-to-text (parakeet:v3 / whisper) and ChatGPT/Codex CLI preset docs.
+- Removed upstream sponsor banners and marketing/SEO landing pages; retargeted update
+  feed metadata (`FEED_REPO`) to `DontAskMeHow/freefall-linux`.
