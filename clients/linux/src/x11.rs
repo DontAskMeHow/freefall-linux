@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
@@ -584,10 +584,20 @@ impl Capture for X11Capture {
 
 // ------------------------------------------------------------------ drive-mode input
 
+fn unheld_modifier_keysyms(held_keys: &[String]) -> Vec<u32> {
+    let agent_held: HashSet<u32> = held_keys.iter().filter_map(|k| keysyms::keysym(k).ok()).collect();
+    keysyms::MODIFIERS
+        .iter()
+        .copied()
+        .filter(|sym| !agent_held.contains(sym))
+        .collect()
+}
+
 /// XTest input for drive mode only: it moves the user's pointer and goes to
 /// the focused window. Refuses while the user holds a modifier.
 pub struct XTestInput {
     x: X11,
+    held: Held,
 }
 
 impl XTestInput {
@@ -596,12 +606,15 @@ impl XTestInput {
             .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
             .map_err(e)?
             .ok_or("the X server lacks XTest")?;
-        Ok(XTestInput { x })
+        Ok(XTestInput {
+            x,
+            held: Held::default(),
+        })
     }
 
     fn user_holds_modifier(&self) -> Result<bool, String> {
         let keys = self.x.conn.query_keymap().map_err(e)?.reply().map_err(e)?.keys;
-        for sym in keysyms::MODIFIERS {
+        for sym in unheld_modifier_keysyms(self.held.keys()) {
             for (code, _) in self.x.keycodes_for(sym)? {
                 if keys[(code / 8) as usize] & (1 << (code % 8)) != 0 {
                     return Ok(true);
@@ -609,6 +622,52 @@ impl XTestInput {
             }
         }
         Ok(false)
+    }
+
+    fn dispatch_ops(&self, ops: &[Op]) -> Result<(), String> {
+        for op in ops {
+            match *op {
+                Op::Motion { x, y } => {
+                    self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
+                }
+                Op::Button { button, press } => {
+                    let kind = if press {
+                        xproto::BUTTON_PRESS_EVENT
+                    } else {
+                        xproto::BUTTON_RELEASE_EVENT
+                    };
+                    self.fake(kind, keysyms::x_button(button), 0, 0)?;
+                }
+                Op::Scroll { x_button, count } => {
+                    for _ in 0..count {
+                        self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
+                        self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
+                    }
+                }
+                Op::Key { keysym, press } => self.key(keysym, press)?,
+                Op::Sleep { ms } => {
+                    self.x.conn.flush().map_err(e)?;
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_held(&mut self, back: bool) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        let events = if back {
+            self.held.let_go_events()
+        } else {
+            self.held.release_events()
+        };
+        let ops = input::ops(&events)?;
+        let res = self.dispatch_ops(&ops).and_then(|()| self.x.conn.sync().map_err(e));
+        self.held.clear();
+        res.map(|()| names)
     }
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
@@ -689,34 +748,25 @@ impl Input for XTestInput {
         if self.user_holds_modifier()? {
             return Err("bad_command: the user holds a modifier key".into());
         }
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => {
-                    self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
-                }
-                Op::Button { button, press } => {
-                    let kind = if press {
-                        xproto::BUTTON_PRESS_EVENT
-                    } else {
-                        xproto::BUTTON_RELEASE_EVENT
-                    };
-                    self.fake(kind, keysyms::x_button(button), 0, 0)?;
-                }
-                Op::Scroll { x_button, count } => {
-                    for _ in 0..count {
-                        self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
-                        self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
-                    }
-                }
-                Op::Key { keysym, press } => self.key(keysym, press)?,
-                Op::Sleep { ms } => {
-                    self.x.conn.flush().map_err(e)?;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                }
-            }
+        for event in events {
+            let ops = input::ops(std::slice::from_ref(event))?;
+            self.dispatch_ops(&ops)?;
+            self.held.apply(event);
         }
         self.x.conn.sync().map_err(e)?;
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release_held(false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_held(true)
     }
 }
 
@@ -789,4 +839,21 @@ pub fn start_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
         })
         .map_err(|err| format!("monitor thread: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_held_modifiers_are_excluded_while_other_modifiers_stay_guarded() {
+        let all = unheld_modifier_keysyms(&[]);
+        assert_eq!(all, keysyms::MODIFIERS);
+
+        let without_shift_ctrl = unheld_modifier_keysyms(&["shift".into(), "ctrl".into()]);
+        assert!(!without_shift_ctrl.contains(&0xffe1));
+        assert!(!without_shift_ctrl.contains(&0xffe3));
+        assert!(without_shift_ctrl.contains(&0xffe9), "alt stays guarded");
+        assert!(without_shift_ctrl.contains(&0xffeb), "super stays guarded");
+    }
 }

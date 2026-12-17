@@ -8,6 +8,10 @@
 //!   as the screencast so absolute pointer positions map to the stream.
 //! - GlobalShortcuts: the stop shortcut (see `monitor`).
 
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -24,8 +28,145 @@ pub const DEVICE_KEYBOARD: u32 = 1;
 pub const DEVICE_POINTER: u32 = 2;
 /// ScreenCast cursor mode: drawn into the frames (so the model sees it).
 pub const CURSOR_EMBEDDED: u32 = 2;
+/// ScreenCast/RemoteDesktop persist_mode: keep permission until revoked.
+pub const PERSIST_REVOKED: u32 = 2;
+/// Persistent portal restore tokens file under `~/.freefall`.
+pub const RESTORE_TOKENS_FILE: &str = "portal-restore-tokens.json";
 /// How long a started stream may take to deliver its first frame.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Key in `portal-restore-tokens.json` isolating monitor/window and
+/// screen-only/RemoteDesktop permissions.
+pub fn token_key(private: bool, remote: bool) -> &'static str {
+    match (private, remote) {
+        (false, false) => "screencast-monitor",
+        (true, false) => "screencast-window",
+        (false, true) => "remotedesktop-monitor",
+        (true, true) => "remotedesktop-window",
+    }
+}
+
+/// Persistent store for xdg-desktop-portal `restore_token`s under `~/.freefall`
+/// (`0700` dir, `0600` atomic file write).
+#[derive(Debug, Clone)]
+pub struct RestoreTokenStore {
+    path: Option<PathBuf>,
+}
+
+impl RestoreTokenStore {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
+    pub fn default_store() -> Self {
+        Self::new(default_tokens_path())
+    }
+
+    fn read_map(&self) -> BTreeMap<String, String> {
+        let Some(path) = &self.path else {
+            return BTreeMap::new();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return BTreeMap::new();
+        };
+        serde_json::from_str::<BTreeMap<String, String>>(&text).unwrap_or_default()
+    }
+
+    fn write_map(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            create_private_dir(dir).map_err(|e| format!("portal tokens dir {}: {e}", dir.display()))?;
+        }
+        let text = serde_json::to_string_pretty(map).map_err(|e| format!("portal tokens serialize: {e}"))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("portal tokens write {}: {err}", path.display()));
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("portal tokens rename {}: {err}", path.display()));
+        }
+        Ok(())
+    }
+
+    pub fn load(&self, key: &str) -> Option<String> {
+        self.read_map()
+            .get(key)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn save(&self, key: &str, token: &str) -> Result<(), String> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() || self.path.is_none() {
+            return Ok(());
+        }
+        let mut map = self.read_map();
+        map.insert(key.to_string(), trimmed.to_string());
+        self.write_map(&map)
+    }
+
+    pub fn remove(&self, key: &str) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut map = self.read_map();
+        if map.remove(key).is_none() {
+            return Ok(());
+        }
+        self.write_map(&map)
+    }
+}
+
+fn default_tokens_path() -> Option<PathBuf> {
+    let order = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    let home = order
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|h| !h.is_empty()))?;
+    Some(Path::new(&home).join(".freefall").join(RESTORE_TOKENS_FILE))
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
 
 pub fn source_type(private: bool) -> u32 {
     if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
@@ -418,5 +559,54 @@ mod tests {
                 on_screen: true
             }]
         );
+    }
+
+    #[test]
+    fn restore_token_store_keys_persistence_and_permissions() {
+        assert_eq!(token_key(false, false), "screencast-monitor");
+        assert_eq!(token_key(true, false), "screencast-window");
+        assert_eq!(token_key(false, true), "remotedesktop-monitor");
+        assert_eq!(token_key(true, true), "remotedesktop-window");
+
+        let dir = std::env::temp_dir().join(format!("freefall-portal-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(".freefall").join(RESTORE_TOKENS_FILE);
+        let store = RestoreTokenStore::new(Some(path.clone()));
+
+        assert_eq!(store.load("screencast-monitor"), None);
+        store.save("screencast-monitor", "   ").unwrap();
+        assert!(!path.exists(), "empty tokens are ignored");
+
+        store.save("screencast-monitor", "tok-1").unwrap();
+        store.save("remotedesktop-window", "tok-2").unwrap();
+        assert_eq!(store.load("screencast-monitor").as_deref(), Some("tok-1"));
+        assert_eq!(store.load("remotedesktop-window").as_deref(), Some("tok-2"));
+
+        // Overwrite keeps other keys intact.
+        store.save("screencast-monitor", "tok-1b").unwrap();
+        assert_eq!(store.load("screencast-monitor").as_deref(), Some("tok-1b"));
+        assert_eq!(store.load("remotedesktop-window").as_deref(), Some("tok-2"));
+
+        // Remove only the named key.
+        store.remove("screencast-monitor").unwrap();
+        assert_eq!(store.load("screencast-monitor"), None);
+        assert_eq!(store.load("remotedesktop-window").as_deref(), Some("tok-2"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode();
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o077, 0);
+            assert_eq!(file_mode & 0o077, 0);
+        }
+
+        // Corrupt file degrades gracefully and can be overwritten.
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(store.load("remotedesktop-window"), None);
+        store.save("screencast-window", "tok-3").unwrap();
+        assert_eq!(store.load("screencast-window").as_deref(), Some("tok-3"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

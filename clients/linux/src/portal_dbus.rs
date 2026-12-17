@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::Connection;
@@ -133,39 +133,105 @@ impl Portal {
         Self::session_handle(&r)
     }
 
-    /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
-    pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
-        const SC: &str = "org.freedesktop.portal.ScreenCast";
+    fn select_devices(
+        &mut self,
+        handle: &ObjectPath<'_>,
+        persist: bool,
+        restore_token: Option<&str>,
+    ) -> Result<(), String> {
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
-        let session = self.create_session(if remote { RD } else { SC })?;
-        let handle = ObjectPath::from(&session);
-        if remote {
-            let token = self.token();
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
-            self.request(RD, "SelectDevices", &token, &(&handle, o))?;
+        let token = self.token();
+        let mut o = Options::new();
+        o.insert("handle_token", Value::from(token.as_str()));
+        o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+        if persist {
+            o.insert("persist_mode", Value::from(portal::PERSIST_REVOKED));
+            if let Some(tok) = restore_token {
+                o.insert("restore_token", Value::from(tok));
+            }
         }
+        self.request(RD, "SelectDevices", &token, &(handle, o)).map(|_| ())
+    }
+
+    fn select_sources(
+        &mut self,
+        handle: &ObjectPath<'_>,
+        private: bool,
+        cursor_embedded: bool,
+        persist: bool,
+        restore_token: Option<&str>,
+    ) -> Result<(), String> {
+        const SC: &str = "org.freedesktop.portal.ScreenCast";
         let token = self.token();
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         o.insert("types", Value::from(portal::source_type(private)));
         o.insert("multiple", Value::from(false));
-        o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
-        if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
-            // Some backends do not offer an embedded cursor: ask without it.
-            let token = self.token();
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::source_type(private)));
-            o.insert("multiple", Value::from(false));
-            self.request(SC, "SelectSources", &token, &(&handle, o))?;
+        if cursor_embedded {
+            o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+        }
+        if persist {
+            o.insert("persist_mode", Value::from(portal::PERSIST_REVOKED));
+            if let Some(tok) = restore_token {
+                o.insert("restore_token", Value::from(tok));
+            }
+        }
+        self.request(SC, "SelectSources", &token, &(handle, o)).map(|_| ())
+    }
+
+    /// Start a screencast (and, for drive mode, remote input in the same
+    /// session). Shows the compositor's picker unless a stored `restore_token`
+    /// is accepted.
+    pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
+        const SC: &str = "org.freedesktop.portal.ScreenCast";
+        const RD: &str = "org.freedesktop.portal.RemoteDesktop";
+        let store = portal::RestoreTokenStore::default_store();
+        let key = portal::token_key(private, remote);
+        let stored = store.load(key);
+
+        let session = self.create_session(if remote { RD } else { SC })?;
+        let handle = ObjectPath::from(&session);
+        if remote {
+            let mut dev_res = self.select_devices(&handle, true, stored.as_deref());
+            if dev_res.is_err() && stored.is_some() {
+                let _ = store.remove(key);
+                dev_res = self.select_devices(&handle, true, None);
+            }
+            if dev_res.is_err() {
+                // Older portals lack persist_mode on SelectDevices: retry plain.
+                self.select_devices(&handle, false, None)?;
+            }
+            // Combined RemoteDesktop+ScreenCast stores persistence on RemoteDesktop.
+            self.select_sources(&handle, private, true, false, None)
+                .or_else(|_| self.select_sources(&handle, private, false, false, None))?;
+        } else {
+            let mut src_res = self.select_sources(&handle, private, true, true, stored.as_deref());
+            if src_res.is_err() && stored.is_some() {
+                let _ = store.remove(key);
+                src_res = self.select_sources(&handle, private, true, true, None);
+            }
+            if src_res.is_err() {
+                // Some backends do not offer an embedded cursor or persist_mode.
+                src_res = self
+                    .select_sources(&handle, private, false, true, None)
+                    .or_else(|_| self.select_sources(&handle, private, false, false, None));
+            }
+            src_res?;
         }
         let token = self.token();
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
-        let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        let results = self
+            .request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))
+            .map_err(|err| {
+                if stored.is_some() && !err.contains("cancelled") {
+                    let _ = store.remove(key);
+                }
+                err
+            })?;
+        if let Some(tok) = results.get("restore_token").and_then(|v| parse_restore_token(v)) {
+            let _ = store.save(key, &tok);
+        }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
@@ -190,6 +256,19 @@ impl Portal {
             stream,
             fd: Some(fd),
         })
+    }
+}
+
+fn parse_restore_token(mut v: &Value) -> Option<String> {
+    while let Value::Value(inner) = v {
+        v = &**inner;
+    }
+    match v {
+        Value::Str(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
     }
 }
 
@@ -407,33 +486,23 @@ impl Capture for PortalCapture {
 /// compositor's dialog).
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    held: Held,
 }
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
-    }
-}
-
-impl Input for RemoteInput {
-    fn name(&self) -> &'static str {
-        "portal-remote-desktop"
-    }
-
-    fn post(
-        &mut self,
-        events: &[PlannedEvent],
-        mode: Mode,
-        target: Option<TargetBinding>,
-    ) -> Result<&'static str, String> {
-        if mode != Mode::Drive {
-            return input::ElementsOnly.post(events, mode, target);
+        RemoteInput {
+            session,
+            held: Held::default(),
         }
+    }
+
+    fn dispatch_ops(&self, ops: &[Op]) -> Result<(), String> {
         let s = &self.session;
         let handle = ObjectPath::from(&s.handle);
         let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
+        for op in ops {
+            match *op {
                 Op::Motion { x, y } => s.notify(
                     "NotifyPointerMotionAbsolute",
                     &(
@@ -464,7 +533,58 @@ impl Input for RemoteInput {
                 Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
             }
         }
+        Ok(())
+    }
+
+    fn release_held(&mut self, back: bool) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        let events = if back {
+            self.held.let_go_events()
+        } else {
+            self.held.release_events()
+        };
+        let ops = input::ops(&events)?;
+        let res = self.dispatch_ops(&ops);
+        self.held.clear();
+        res.map(|()| names)
+    }
+}
+
+impl Input for RemoteInput {
+    fn name(&self) -> &'static str {
+        "portal-remote-desktop"
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        if mode != Mode::Drive {
+            return input::ElementsOnly.post(events, mode, target);
+        }
+        for event in events {
+            let ops = input::ops(std::slice::from_ref(event))?;
+            self.dispatch_ops(&ops)?;
+            self.held.apply(event);
+        }
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release_held(false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_held(true)
     }
 }
 
@@ -578,5 +698,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(streams(props), vec![want]);
+    }
+
+    #[test]
+    fn restore_token_parses_variants_and_skips_empty_values() {
+        assert_eq!(
+            parse_restore_token(&Value::from("abc-123")),
+            Some("abc-123".into())
+        );
+        let boxed = Value::Value(Box::new(Value::from("  tok-xyz  ")));
+        assert_eq!(parse_restore_token(&boxed), Some("tok-xyz".into()));
+        assert_eq!(parse_restore_token(&Value::from("   ")), None);
+        assert_eq!(parse_restore_token(&Value::from(42u32)), None);
     }
 }
