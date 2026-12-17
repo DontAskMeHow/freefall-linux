@@ -9,9 +9,11 @@ import time
 import unicodedata
 import uuid
 from collections import deque
+from collections.abc import Callable
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
+from typing import Any
 
 from PIL import Image
 
@@ -248,6 +250,18 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
+_AUDIO_ERROR_CODES = frozenset({"audio", "audio_busy", "audio_empty", "missing_key"})
+
+
+def _bridge_state(label: str) -> str:
+    """Map session status labels to compact audio-bridge states."""
+    if label == "Listening":
+        return "listening"
+    if label == "Thinking":
+        return "thinking"
+    if label == "Paused":
+        return "paused"
+    return "busy"
 
 
 class Session:
@@ -274,6 +288,7 @@ class Session:
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
+        self._audio_observers: set[Callable[[dict[str, Any]], None]] = set()
         self.job = None
         # A Live `act` or `draw` batch holds the turn (live_turn). idle()
         # watches this as well as `job`: Live does not use `job`, and a second
@@ -384,6 +399,17 @@ class Session:
 
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
+    def add_audio_observer(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        self._audio_observers.add(cb)
+
+    def remove_audio_observer(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        self._audio_observers.discard(cb)
+
+    def _notify_audio(self, event: dict[str, Any]) -> None:
+        for cb in list(self._audio_observers):
+            with suppress(Exception):
+                cb(event)
+
     async def emit(self, kind, **data):
         if self.ws is not None:
             await self.ws.send(
@@ -398,6 +424,15 @@ class Session:
                     allow_nan=False,
                 )
             )
+        if kind == "error" and data.get("code") in _AUDIO_ERROR_CODES:
+            self._notify_audio(
+                {
+                    "type": "audio.error",
+                    "code": data["code"],
+                    "message": str(data.get("message", "")),
+                    "session": self.id,
+                }
+            )
 
     async def emit_media(self, kind, payload):
         """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
@@ -411,6 +446,14 @@ class Session:
         if value != self.status:
             self.status = value
             await self.emit("computer.label.updated", label=value)
+            self._notify_audio(
+                {
+                    "type": "audio.state",
+                    "state": _bridge_state(value),
+                    "label": value,
+                    "session": self.id,
+                }
+            )
 
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
@@ -514,30 +557,64 @@ class Session:
         except Exception as exc:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
+    def feed_audio(self, payload: bytes) -> None:
+        """Append 24 kHz mono PCM16 audio from either the screen client or an audio source."""
+        if self.live is not None:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            self.live.feed_audio(payload)
+            return
+        if len(payload) % 2:
+            self.drop_audio()
+            raise ValueError("invalid PCM16")
+        if self.audio_overflow:
+            return  # past the cap: dropped until end_audio, which says so
+        if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
+            # Not an invalid event: the user just talked long. Nothing of
+            # this recording is transcribed or sent anywhere.
+            self.drop_audio()
+            self.audio_overflow = True
+            return
+        self.audio.extend(payload)
+        self.feed_early(payload)
+
+    async def end_audio(self, pointer: dict | None = None) -> None:
+        """Finalize the buffered utterance and start transcription + task planning."""
+        if self.live is not None:
+            return
+        if self.audio_overflow:
+            self.audio_overflow = False
+            self.drop_audio()
+            await self.audio_error(
+                f"Over {MAX_TALK_S} s. Say it in parts.",
+                f"That push to talk ran past {MAX_TALK_S} s, the most Freefall transcribes at a "
+                "time. Nothing was sent. Say it in shorter parts, or type it.",
+            )
+            return
+        # Both are ordinary at the talk keys, not protocol errors: a
+        # tap shorter than the mic's start-up sends no PCM, and a
+        # second utterance can end while the first is transcribing.
+        if self.transcription and not self.transcription.done():
+            self.drop_audio()  # never prepend it to the next utterance
+            await self.emit("error", code="audio_busy", message="Still transcribing, try again")
+            return
+        if not self.audio:
+            await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
+            return
+        # Where a spoken "click" lands: the pointer when the talk keys
+        # were released (instant commands).
+        self.request_pointer = pointer
+        early, self.early = self.early, None
+        self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+        self.audio.clear()
+
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
-        if kind == 2 and self.live is not None:
-            if len(payload) % 2:
-                raise ValueError("invalid PCM16")
-            self.live.feed_audio(payload)
-            return
         if kind == 2:
-            if len(payload) % 2:
-                self.drop_audio()
-                raise ValueError("invalid PCM16")
-            if self.audio_overflow:
-                return  # past the cap: dropped until input.audio.end, which says so
-            if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
-                # Not an invalid event: the user just talked long. Nothing of
-                # this recording is transcribed or sent anywhere.
-                self.drop_audio()
-                self.audio_overflow = True
-                return
-            self.audio.extend(payload)
-            self.feed_early(payload)
+            self.feed_audio(payload)
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
@@ -758,31 +835,7 @@ class Session:
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
             case "input.audio.end":
-                if self.audio_overflow:
-                    self.audio_overflow = False
-                    self.drop_audio()
-                    await self.audio_error(
-                        f"Over {MAX_TALK_S} s. Say it in parts.",
-                        f"That push to talk ran past {MAX_TALK_S} s, the most Freefall transcribes at a "
-                        "time. Nothing was sent. Say it in shorter parts, or type it.",
-                    )
-                    return
-                # Both are ordinary at the talk keys, not protocol errors: a
-                # tap shorter than the mic's start-up sends no PCM, and a
-                # second utterance can end while the first is transcribing.
-                if self.transcription and not self.transcription.done():
-                    self.drop_audio()  # never prepend it to the next utterance
-                    await self.emit("error", code="audio_busy", message="Still transcribing, try again")
-                    return
-                if not self.audio:
-                    await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
-                    return
-                # Where a spoken "click" lands: the pointer when the talk keys
-                # were released (instant commands).
-                self.request_pointer = _point(d.get("pointer"))
-                early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
-                self.audio.clear()
+                await self.end_audio(_point(d.get("pointer")))
             case "input.text.append":
                 replay = d.get("replay", False)
                 if not isinstance(replay, bool):

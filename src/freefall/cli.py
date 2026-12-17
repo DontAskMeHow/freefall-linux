@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TextIO
 
 from . import __version__, app_status
-from .config import Config, ConfigError, load_config, split_spec
+from .config import Config, ConfigError, _is_loopback as _is_loopback_host, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -95,6 +95,8 @@ def _config_from_args(args) -> Config:
         "display": getattr(args, "display", None),
         "stt": getattr(args, "stt", None),
         "stt_language": getattr(args, "stt_language", None),
+        "audio_source": getattr(args, "audio_source", None),
+        "audio_device": getattr(args, "audio_device", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
     }
@@ -820,6 +822,11 @@ def cmd_doctor(args) -> int:
             print_report(line.strip(), rest="  ")
     print()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
+    tok_state = "set" if cfg.audio_token() else "unset"
+    print_report(
+        f"Audio source: {cfg.audio_source} (device={cfg.audio_device}, {cfg.audio_token_env}={tok_state})",
+        rest="  ",
+    )
     selection = (None, None) if sys.platform == "win32" else app_selection()
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
@@ -1556,6 +1563,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="the app's model choice: used unless the config file or the environment sets provider",
     )
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    serve.add_argument(
+        "--audio-source",
+        choices=["client", "local", "remote", "off"],
+        help="where speech audio comes from: client | local | remote | off",
+    )
+    serve.add_argument("--audio-device", help="input device name or index for --audio-source local")
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.add_argument(
@@ -1574,6 +1587,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
     )
     speech.set_defaults(func=cmd_speech_model)
+    audio = sub.add_parser("audio", help="audio input devices and bridge helpers")
+    asub = audio.add_subparsers(dest="audio_cmd", required=True)
+    asub.add_parser("devices", help="list available microphone input devices")
+    audio.set_defaults(func=cmd_audio)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -1844,10 +1861,27 @@ def cmd_serve(args):
     if not 0 <= args.port <= 65535:
         print(f"error: port must be 0-65535, got {args.port}", file=sys.stderr)
         return 2
+    if not _is_loopback_host(args.host):
+        try:
+            socket.getaddrinfo(args.host, args.port)
+        except socket.gaierror as exc:
+            print(f"error: cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
+    if cfg.audio_source == "remote" and not _is_loopback_host(args.host) and not cfg.audio_token():
+        print(
+            f"error: --audio-source remote on non-loopback host {args.host!r} requires {cfg.audio_token_env} to be set.",
+            file=sys.stderr,
+        )
+        return 2
     print(
         f"brain listening on ws://{args.host}:{args.port}/v1/session (provider={cfg.provider} decider={cfg.decider})",
         flush=True,
     )
+    if cfg.audio_source == "remote":
+        print(
+            f"audio bridge: http://{args.host}:{args.port}/bridge (ws://{args.host}:{args.port}/v1/audio)",
+            flush=True,
+        )
     try:
         asyncio.run(serve(args.host, args.port, cfg))
     except OSError as exc:
@@ -1920,6 +1954,23 @@ def cmd_speech_model(args):
         print(f"error {exc}", flush=True)
         return 1
     print("ready", flush=True)
+    return 0
+
+
+def cmd_audio(args) -> int:
+    from .server.audio_local import list_input_devices
+
+    try:
+        devices = list_input_devices()
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not devices:
+        print("No audio input devices found.")
+        return 0
+    for d in devices:
+        mark = " (default)" if d["default"] else ""
+        print(f"{d['index']}: {d['name']} [{d['channels']}ch @ {d['default_samplerate']} Hz]{mark}")
     return 0
 
 

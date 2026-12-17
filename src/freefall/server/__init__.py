@@ -18,13 +18,19 @@ import secrets
 import struct
 import sys
 import tempfile
+from collections import deque
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from .audio_bridge import handle_audio_ws, make_process_request
+from .audio_local import run_local_mic
 from .dispatch import DryRunOnly, MissingKey
-from .session import Session
+from .session import Session, _bridge_state
 
 
 def socket_path(port):
@@ -104,6 +110,45 @@ class Hub:
         self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
         self._nonces = set()  # owner nonces already used: a proof is good once
         self._control_tasks: set[asyncio.Task] = set()  # control requests in flight
+        self._audio_nonces: set[str] = set()
+        self._audio_nonce_order: deque[str] = deque()
+        self._audio_bridges: set[Callable[[dict[str, Any]], None]] = set()
+
+    def audio_nonce_seen(self, nonce: str) -> bool:
+        return nonce in self._audio_nonces
+
+    def record_audio_nonce(self, nonce: str) -> None:
+        if nonce in self._audio_nonces:
+            return
+        if len(self._audio_nonce_order) >= 4096:
+            oldest = self._audio_nonce_order.popleft()
+            self._audio_nonces.discard(oldest)
+        self._audio_nonce_order.append(nonce)
+        self._audio_nonces.add(nonce)
+
+    def add_audio_bridge(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        self._audio_bridges.add(cb)
+
+    def remove_audio_bridge(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        self._audio_bridges.discard(cb)
+
+    def _notify_audio_bridges(self, event: dict[str, Any]) -> None:
+        for cb in list(self._audio_bridges):
+            with suppress(Exception):
+                cb(event)
+
+    def resolve_audio_session(self, session_id: str | None) -> tuple[Session | None, str | None]:
+        """Resolve which active screen session receives audio ingress."""
+        if session_id is not None:
+            for s in self.sessions:
+                if s.id == session_id:
+                    return s, None
+            return None, "unknown_session"
+        if not self.sessions:
+            return None, "no_screen_client"
+        if len(self.sessions) > 1:
+            return None, "ambiguous_session"
+        return next(iter(self.sessions)), None
 
     @property
     def owner_only(self) -> bool:
@@ -127,7 +172,11 @@ class Hub:
         return self.owner_proof(data) is not None
 
     async def websocket(self, ws):
-        if ws.request.path != "/v1/session":
+        path = (ws.request.path or "").split("?", 1)[0]
+        if path == "/v1/audio":
+            await handle_audio_ws(self, ws)
+            return
+        if path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
         s = Session(self.cfg, ws, task_ids=self.task_ids)
@@ -151,6 +200,10 @@ class Hub:
             s.owner_proof = proof
             await s.create(first["data"])
             self.sessions.add(s)
+            s.add_audio_observer(self._notify_audio_bridges)
+            self._notify_audio_bridges(
+                {"type": "audio.state", "state": _bridge_state(s.status), "label": s.status, "session": s.id}
+            )
             async for msg in ws:
                 try:
                     await s.receive(msg)
@@ -179,7 +232,12 @@ class Hub:
         except ConnectionClosed:
             pass
         finally:
+            s.remove_audio_observer(self._notify_audio_bridges)
             self.sessions.discard(s)
+            if not self.sessions:
+                self._notify_audio_bridges(
+                    {"type": "audio.state", "state": "no_screen_client", "label": "No client", "session": None}
+                )
             await s.close()
 
     async def control(self, reader, writer, *, token=None):
@@ -288,14 +346,27 @@ def ws_logger() -> logging.Logger:
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    remote_mode = cfg.audio_source == "remote"
+    serve_kwargs: dict[str, Any] = {
+        "max_size": 8 << 20,
+        "origins": None if remote_mode else [None],
+        "logger": ws_logger(),
+    }
+    if remote_mode:
+        serve_kwargs["process_request"] = make_process_request(cfg)
+    async with listen(hub.websocket, host, port, **serve_kwargs):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:
             control = await asyncio.start_unix_server(hub.control, path)
+        mic_task = asyncio.create_task(run_local_mic(hub)) if cfg.audio_source == "local" else None
         async with control:
             try:
                 await asyncio.Future()
             finally:
+                if mic_task is not None:
+                    mic_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await mic_task
                 # Before the control server closes: it would wait for them.
                 await hub.cancel_control()

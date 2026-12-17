@@ -123,6 +123,11 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # Audio ingress source/device/token: a cloned repo must not reroute mic input.
+        "audio",
+        "audio_source",
+        "audio_device",
+        "audio_token_env",
     }
 )
 
@@ -263,6 +268,11 @@ class Config:
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
 
+    # audio input source for serve: "client" | "local" | "remote" | "off"
+    audio_source: str = "client"
+    audio_device: str = "default"
+    audio_token_env: str = "FREEFALL_AUDIO_TOKEN"
+
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
@@ -321,6 +331,14 @@ class Config:
             if os.environ.get(name):
                 return name
         return None
+
+    def audio_token(self) -> str | None:
+        """Bearer/HMAC secret for `/v1/audio` remote bridge, from `audio_token_env`."""
+        name = (self.audio_token_env or "").strip()
+        if not name:
+            return None
+        value = (os.environ.get(name) or "").strip()
+        return value or None
 
     def base_url(self, vendor: str) -> str:
         url = self.base_url_unchecked(vendor)
@@ -412,6 +430,25 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
+AUDIO_SOURCES = frozenset({"client", "local", "remote", "off"})
+_AUDIO_TABLE_KEYS = frozenset({"source", "device", "token_env"})
+
+
+def _checked_audio(value: Any) -> dict[str, str]:
+    """[audio] table: source, device, token_env."""
+    if not isinstance(value, dict):
+        raise ValueError(f"config 'audio' must be a table, got {value!r}")
+    unknown = sorted(set(value) - _AUDIO_TABLE_KEYS)
+    if unknown:
+        raise ValueError(f"config 'audio' has unknown keys: {', '.join(unknown)}")
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        if not isinstance(v, str):
+            raise ValueError(f"config 'audio.{k}' must be a string, got {v!r}")
+        out[k] = v
+    return out
+
+
 INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
 
 
@@ -433,6 +470,17 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
                 cfg.base_urls.update(value)
         elif key == "ollama":
             cfg.ollama.update(_checked_ollama(value))
+        elif key == "audio":
+            audio = _checked_audio(value)
+            if "source" in audio:
+                cfg.audio_source = audio["source"]
+                applied.add("audio_source")
+            if "device" in audio:
+                cfg.audio_device = audio["device"]
+                applied.add("audio_device")
+            if "token_env" in audio:
+                cfg.audio_token_env = audio["token_env"]
+                applied.add("audio_token_env")
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
     return applied
@@ -612,6 +660,17 @@ def load_config(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    audio_source = str(cfg.audio_source or "client").strip().lower()
+    if audio_source not in AUDIO_SOURCES:
+        raise ConfigError(
+            f"audio_source must be client, local, remote or off, not {cfg.audio_source!r} "
+            "(check --audio-source, FREEFALL_AUDIO_SOURCE or [audio].source)"
+        )
+    cfg.audio_source = audio_source
+    if cfg.audio_token_env.strip():
+        from .redact import remember_env
+
+        remember_env(cfg.audio_token_env.strip())
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local

@@ -1,0 +1,548 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Freefall Remote Audio Bridge</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #2a323d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --blue: #58a6ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      place-items: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 560px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    h1 { font-size: 18px; margin: 0; font-weight: 600; }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--accent); border-color: rgba(63, 185, 80, .45); }
+    .badge.think { color: var(--blue); border-color: rgba(88, 166, 255, .45); }
+    .badge.warn { color: var(--warn); border-color: rgba(210, 153, 34, .45); }
+    .badge.err { color: var(--err); border-color: rgba(248, 81, 73, .45); }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 5px; }
+    .field { flex: 1; min-width: 180px; }
+    input, select, button {
+      font: inherit;
+      color: var(--text);
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+    input, select { width: 100%; }
+    button { cursor: pointer; font-weight: 600; transition: opacity .15s, border-color .15s; }
+    button:hover:not(:disabled) { border-color: var(--blue); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .btn-primary { background: #1f6feb; border-color: #388bfd; }
+    .ptt {
+      width: 100%;
+      padding: 22px 16px;
+      font-size: 16px;
+      border-radius: 12px;
+      background: #162436;
+      border: 2px solid #2b4c73;
+      user-select: none;
+      touch-action: none;
+    }
+    .ptt.recording {
+      background: #3a191c;
+      border-color: var(--err);
+      color: #ffdcd8;
+    }
+    .meter-wrap {
+      height: 8px;
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .meter-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--warn), var(--err));
+      transition: width 60ms linear;
+    }
+    .log {
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      max-height: 160px;
+      overflow-y: auto;
+      color: var(--muted);
+    }
+    .hint { font-size: 12px; color: var(--muted); margin: 0; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="head">
+      <h1>Freefall Audio Bridge</h1>
+      <span id="statusBadge" class="badge">Disconnected</span>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="tokenInput">Bridge token (leave blank for local no-token mode)</label>
+        <input id="tokenInput" type="password" autocomplete="off" placeholder="FREEFALL_AUDIO_TOKEN">
+      </div>
+      <div style="align-self: flex-end;">
+        <button id="connectBtn" class="btn-primary" type="button">Connect</button>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="micSelect">Microphone</label>
+        <select id="micSelect"></select>
+      </div>
+      <div class="field">
+        <label for="modeSelect">Mode</label>
+        <select id="modeSelect">
+          <option value="ptt">Hold to Talk (Space / Button)</option>
+          <option value="vad">Hands-free (VAD)</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="vadRow" class="row" style="display:none;">
+      <div class="field">
+        <label for="vadThresh">VAD threshold: <span id="vadVal">-36</span> dBFS</label>
+        <input id="vadThresh" type="range" min="-55" max="-15" step="1" value="-36">
+      </div>
+    </div>
+
+    <button id="pttBtn" class="ptt" type="button" disabled>Hold to Talk (or hold Space)</button>
+    <div class="meter-wrap"><div id="meterBar" class="meter-bar"></div></div>
+
+    <p class="hint">Audio streams 24 kHz mono PCM16 to <code>/v1/audio</code>. Press <kbd>Esc</kbd> to cancel current speech buffer.</p>
+    <div id="logBox" class="log" aria-live="polite"></div>
+  </main>
+
+  <script>
+    (() => {
+      const TARGET_RATE = 24000;
+      const HANGOVER_MS = 600;
+      const badge = document.getElementById("statusBadge");
+      const tokenInput = document.getElementById("tokenInput");
+      const connectBtn = document.getElementById("connectBtn");
+      const micSelect = document.getElementById("micSelect");
+      const modeSelect = document.getElementById("modeSelect");
+      const vadRow = document.getElementById("vadRow");
+      const vadThresh = document.getElementById("vadThresh");
+      const vadVal = document.getElementById("vadVal");
+      const pttBtn = document.getElementById("pttBtn");
+      const meterBar = document.getElementById("meterBar");
+      const logBox = document.getElementById("logBox");
+
+      let ws = null;
+      let bridgeReady = false;
+      let audioCtx = null;
+      let mediaStream = null;
+      let sourceNode = null;
+      let processorNode = null;
+      let workletUrl = null;
+      let seq = 0;
+      let recording = false;
+      let vadOpen = false;
+      let lastSpeechAt = 0;
+      let spaceHeld = false;
+
+      function addLog(msg) {
+        const line = document.createElement("div");
+        const now = new Date().toLocaleTimeString();
+        line.textContent = `[${now}] ${msg}`;
+        logBox.appendChild(line);
+        while (logBox.children.length > 24) {
+          logBox.removeChild(logBox.firstChild);
+        }
+        logBox.scrollTop = logBox.scrollHeight;
+      }
+
+      function setBadge(text, cls) {
+        badge.textContent = text;
+        badge.className = "badge" + (cls ? " " + cls : "");
+      }
+
+      function randomNonce() {
+        const buf = new Uint8Array(24);
+        crypto.getRandomValues(buf);
+        return Array.from(buf, b => b.toString(16).padStart(2, "0")).join("");
+      }
+
+      async function hmacHex(secret, message) {
+        const enc = new TextEncoder();
+        const key = await crypto.subtle.importKey(
+          "raw",
+          enc.encode(secret),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"]
+        );
+        const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+        return Array.from(new Uint8Array(sig), b => b.toString(16).padStart(2, "0")).join("");
+      }
+
+      function resampleTo24kInt16(floatSamples, srcRate) {
+        if (srcRate === TARGET_RATE) {
+          const out = new Int16Array(floatSamples.length);
+          for (let i = 0; i < floatSamples.length; i++) {
+            const s = Math.max(-1, Math.min(1, floatSamples[i]));
+            out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+          }
+          return out;
+        }
+        const n = Math.floor(floatSamples.length * TARGET_RATE / srcRate);
+        const out = new Int16Array(n);
+        const ratio = srcRate / TARGET_RATE;
+        for (let i = 0; i < n; i++) {
+          const pos = i * ratio;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const a = floatSamples[idx] || 0;
+          const b = idx + 1 < floatSamples.length ? floatSamples[idx + 1] : a;
+          const s = Math.max(-1, Math.min(1, a + (b - a) * frac));
+          out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+        }
+        return out;
+      }
+
+      function packKind2Frame(pcmInt16) {
+        seq += 1;
+        const headerBytes = 13;
+        const buf = new ArrayBuffer(headerBytes + pcmInt16.byteLength);
+        const view = new DataView(buf);
+        view.setUint8(0, 2);
+        view.setFloat64(1, performance.now() / 1000, false);
+        view.setUint32(9, seq >>> 0, false);
+        new Uint8Array(buf, headerBytes).set(new Uint8Array(pcmInt16.buffer, pcmInt16.byteOffset, pcmInt16.byteLength));
+        return buf;
+      }
+
+      function sendAudioChunk(floatSamples) {
+        if (!bridgeReady || !ws || ws.readyState !== WebSocket.OPEN) return;
+        let sum = 0;
+        for (let i = 0; i < floatSamples.length; i++) {
+          sum += floatSamples[i] * floatSamples[i];
+        }
+        const rms = Math.sqrt(sum / Math.max(1, floatSamples.length));
+        const db = rms > 1e-6 ? 20 * Math.log10(rms) : -120;
+        const pct = Math.max(0, Math.min(100, ((db + 60) / 55) * 100));
+        meterBar.style.width = `${pct.toFixed(0)}%`;
+
+        const mode = modeSelect.value;
+        if (mode === "vad") {
+          const thresh = Number(vadThresh.value);
+          const now = performance.now();
+          if (db >= thresh) {
+            if (!vadOpen) {
+              vadOpen = true;
+              pttBtn.classList.add("recording");
+              pttBtn.textContent = "Listening (VAD active)...";
+            }
+            lastSpeechAt = now;
+          }
+          if (vadOpen) {
+            const pcm = resampleTo24kInt16(floatSamples, audioCtx.sampleRate);
+            if (pcm.length) ws.send(packKind2Frame(pcm));
+            if (now - lastSpeechAt >= HANGOVER_MS) {
+              vadOpen = false;
+              pttBtn.classList.remove("recording");
+              pttBtn.textContent = "Hands-free VAD armed";
+              ws.send(JSON.stringify({ type: "audio.end" }));
+            }
+          }
+          return;
+        }
+
+        if (!recording) return;
+        const pcm = resampleTo24kInt16(floatSamples, audioCtx.sampleRate);
+        if (pcm.length) ws.send(packKind2Frame(pcm));
+      }
+
+      async function populateMics() {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices.filter(d => d.kind === "audioinput");
+        const prev = micSelect.value;
+        micSelect.innerHTML = "";
+        inputs.forEach((d, idx) => {
+          const opt = document.createElement("option");
+          opt.value = d.deviceId;
+          opt.textContent = d.label || `Microphone ${idx + 1}`;
+          micSelect.appendChild(opt);
+        });
+        if (prev && Array.from(micSelect.options).some(o => o.value === prev)) {
+          micSelect.value = prev;
+        }
+      }
+
+      async function startCapture() {
+        stopCapture();
+        const deviceId = micSelect.value ? { exact: micSelect.value } : undefined;
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            deviceId,
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+        await populateMics();
+        audioCtx = new AudioContext();
+        sourceNode = audioCtx.createMediaStreamSource(mediaStream);
+
+        if (audioCtx.audioWorklet) {
+          const workletCode = `
+            class FreefallCaptureProcessor extends AudioWorkletProcessor {
+              process(inputs) {
+                const ch = inputs[0] && inputs[0][0];
+                if (ch && ch.length) this.port.postMessage(new Float32Array(ch));
+                return true;
+              }
+            }
+            registerProcessor("freefall-capture", FreefallCaptureProcessor);
+          `;
+          workletUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+          await audioCtx.audioWorklet.addModule(workletUrl);
+          processorNode = new AudioWorkletNode(audioCtx, "freefall-capture");
+          processorNode.port.onmessage = ev => sendAudioChunk(ev.data);
+          sourceNode.connect(processorNode);
+          processorNode.connect(audioCtx.destination);
+        } else {
+          processorNode = audioCtx.createScriptProcessor(1024, 1, 1);
+          processorNode.onaudioprocess = ev => sendAudioChunk(ev.inputBuffer.getChannelData(0));
+          sourceNode.connect(processorNode);
+          processorNode.connect(audioCtx.destination);
+        }
+      }
+
+      function stopCapture() {
+        recording = false;
+        vadOpen = false;
+        meterBar.style.width = "0%";
+        if (processorNode) {
+          processorNode.disconnect();
+          processorNode = null;
+        }
+        if (sourceNode) {
+          sourceNode.disconnect();
+          sourceNode = null;
+        }
+        if (workletUrl) {
+          URL.revokeObjectURL(workletUrl);
+          workletUrl = null;
+        }
+        if (audioCtx) {
+          audioCtx.close().catch(() => {});
+          audioCtx = null;
+        }
+        if (mediaStream) {
+          mediaStream.getTracks().forEach(t => t.stop());
+          mediaStream = null;
+        }
+      }
+
+      function applyState(state, label) {
+        if (state === "listening") setBadge(label || "Listening", "ok");
+        else if (state === "thinking") setBadge(label || "Thinking", "think");
+        else if (state === "no_screen_client" || state === "ambiguous_session") setBadge("No screen client", "warn");
+        else if (state === "paused") setBadge(label || "Paused", "warn");
+        else setBadge(label || state || "Busy", "warn");
+      }
+
+      async function connect() {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.close();
+          return;
+        }
+        bridgeReady = false;
+        connectBtn.disabled = true;
+        setBadge("Connecting...", "warn");
+        try {
+          await startCapture();
+        } catch (err) {
+          addLog(`Mic error: ${err.message || err}`);
+          setBadge("Mic error", "err");
+          connectBtn.disabled = false;
+          return;
+        }
+
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const socket = new WebSocket(`${proto}//${location.host}/v1/audio`);
+        socket.binaryType = "arraybuffer";
+        const token = tokenInput.value.trim();
+        const nonce = randomNonce();
+
+        socket.onopen = async () => {
+          const hello = { type: "audio.hello", nonce };
+          if (token) {
+            hello.proof = await hmacHex(token, "freefall audio bridge\n" + nonce);
+          }
+          socket.send(JSON.stringify(hello));
+        };
+
+        socket.onmessage = async ev => {
+          if (typeof ev.data !== "string") return;
+          let msg;
+          try {
+            msg = JSON.parse(ev.data);
+          } catch {
+            return;
+          }
+          if (msg.type === "audio.ready") {
+            if (token) {
+              const expected = await hmacHex(token, "freefall audio brain\n" + nonce);
+              if (msg.proof !== expected) {
+                addLog("Server proof mismatch — closing.");
+                socket.close();
+                return;
+              }
+            }
+            applyState(msg.state);
+            bridgeReady = true;
+            pttBtn.disabled = modeSelect.value !== "ptt";
+            pttBtn.textContent = modeSelect.value === "vad" ? "Hands-free VAD armed" : "Hold to Talk (or hold Space)";
+            connectBtn.textContent = "Disconnect";
+            connectBtn.disabled = false;
+            addLog(`Connected (rate=${msg.rate} Hz, session=${msg.session || "none"})`);
+          } else if (msg.type === "audio.state") {
+            applyState(msg.state, msg.label);
+          } else if (msg.type === "audio.error") {
+            setBadge(msg.code || "Error", "err");
+            addLog(`Error (${msg.code}): ${msg.message}`);
+          }
+        };
+
+        socket.onclose = ev => {
+          bridgeReady = false;
+          ws = null;
+          stopCapture();
+          pttBtn.disabled = true;
+          pttBtn.classList.remove("recording");
+          connectBtn.textContent = "Connect";
+          connectBtn.disabled = false;
+          setBadge("Disconnected", "");
+          addLog(`Disconnected (${ev.code}${ev.reason ? ": " + ev.reason : ""})`);
+        };
+
+        socket.onerror = () => {
+          addLog("WebSocket error");
+        };
+
+        ws = socket;
+      }
+
+      function beginTalk() {
+        if (!bridgeReady || !ws || ws.readyState !== WebSocket.OPEN || modeSelect.value !== "ptt" || recording) return;
+        recording = true;
+        pttBtn.classList.add("recording");
+        pttBtn.textContent = "Recording... Release to send";
+      }
+
+      function finishTalk() {
+        if (!recording) return;
+        recording = false;
+        pttBtn.classList.remove("recording");
+        pttBtn.textContent = "Hold to Talk (or hold Space)";
+        if (bridgeReady && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "audio.end" }));
+        }
+      }
+
+      connectBtn.addEventListener("click", connect);
+      micSelect.addEventListener("change", () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          startCapture().catch(err => addLog(`Mic switch error: ${err.message || err}`));
+        }
+      });
+      modeSelect.addEventListener("change", () => {
+        const isVad = modeSelect.value === "vad";
+        vadRow.style.display = isVad ? "flex" : "none";
+        if ((recording || vadOpen) && bridgeReady && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "audio.cancel" }));
+        }
+        vadOpen = false;
+        recording = false;
+        pttBtn.classList.remove("recording");
+        pttBtn.disabled = !bridgeReady || !ws || ws.readyState !== WebSocket.OPEN || isVad;
+        pttBtn.textContent = isVad ? "Hands-free VAD armed" : "Hold to Talk (or hold Space)";
+      });
+      vadThresh.addEventListener("input", () => { vadVal.textContent = vadThresh.value; });
+
+      pttBtn.addEventListener("pointerdown", e => {
+        e.preventDefault();
+        pttBtn.setPointerCapture(e.pointerId);
+        beginTalk();
+      });
+      pttBtn.addEventListener("pointerup", finishTalk);
+      pttBtn.addEventListener("pointercancel", finishTalk);
+
+      window.addEventListener("keydown", e => {
+        if (e.target === tokenInput) return;
+        if (e.code === "Space" && !spaceHeld && modeSelect.value === "ptt" && bridgeReady) {
+          e.preventDefault();
+          spaceHeld = true;
+          beginTalk();
+        } else if (e.code === "Escape" && bridgeReady && ws && ws.readyState === WebSocket.OPEN) {
+          recording = false;
+          vadOpen = false;
+          pttBtn.classList.remove("recording");
+          ws.send(JSON.stringify({ type: "audio.cancel" }));
+          addLog("Cancelled buffered speech");
+        }
+      });
+      window.addEventListener("keyup", e => {
+        if (e.code === "Space" && spaceHeld) {
+          spaceHeld = false;
+          finishTalk();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
