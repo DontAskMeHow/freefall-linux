@@ -1591,6 +1591,41 @@ def build_parser() -> argparse.ArgumentParser:
     asub = audio.add_subparsers(dest="audio_cmd", required=True)
     asub.add_parser("devices", help="list available microphone input devices")
     audio.set_defaults(func=cmd_audio)
+    mic_bridge = sub.add_parser(
+        "mic-bridge",
+        help="stream local microphone to a remote brain /v1/audio bridge",
+    )
+    mic_bridge.add_argument(
+        "--url",
+        default="ws://127.0.0.1:8765/v1/audio",
+        help="brain /v1/audio URL (ws://, wss://, http://, or https://)",
+    )
+    mic_bridge.add_argument(
+        "--token-env",
+        default="FREEFALL_AUDIO_TOKEN",
+        help="env var holding the /v1/audio HMAC token",
+    )
+    mic_bridge.add_argument(
+        "--device",
+        default="default",
+        help="input device name or index",
+    )
+    mic_bridge.add_argument(
+        "--mode",
+        choices=["vad", "ptt"],
+        default="vad",
+        help="capture mode: hands-free vad or terminal enter ptt",
+    )
+    mic_bridge.add_argument(
+        "--session-id",
+        help="optional target screen session id on the brain",
+    )
+    mic_bridge.add_argument(
+        "--play-voice",
+        action="store_true",
+        help="play incoming kind=3 24 kHz PCM voice replies locally",
+    )
+    mic_bridge.set_defaults(func=cmd_mic_bridge)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -1972,6 +2007,33 @@ def cmd_audio(args) -> int:
         mark = " (default)" if d["default"] else ""
         print(f"{d['index']}: {d['name']} [{d['channels']}ch @ {d['default_samplerate']} Hz]{mark}")
     return 0
+
+
+def cmd_mic_bridge(args) -> int:
+    from .redact import remember_env
+    from .server.mic_bridge import run_mic_bridge
+
+    token_env = (getattr(args, "token_env", "FREEFALL_AUDIO_TOKEN") or "").strip()
+    token: str | None = None
+    if token_env:
+        remember_env(token_env)
+        token = os.environ.get(token_env, "").strip() or None
+    try:
+        return asyncio.run(
+            run_mic_bridge(
+                args.url,
+                token=token,
+                device=args.device,
+                mode=args.mode,
+                session_id=args.session_id,
+                play_voice=args.play_voice,
+            )
+        )
+    except KeyboardInterrupt:
+        return 0
+    except (RuntimeError, ValueError, TypeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_mcp(args):

@@ -27,6 +27,7 @@ from freefall.server import Hub
 from freefall.server.audio_bridge import (
     AUDIO_BRAIN_ROLE,
     AUDIO_BRIDGE_ROLE,
+    bridge_html,
     bridge_proof,
     is_loopback_peer,
     make_process_request,
@@ -464,3 +465,59 @@ def test_process_request_rejects_duplicate_headers():
     )
     resp = proc(None, req)
     assert resp is not None and resp.status_code == 403
+
+
+def test_bridge_forwards_say_and_voice_out_per_session():
+    async def run():
+        cfg = Config(provider="fake", decider="fake", stt="fake:ok", audio_source="remote")
+        hub = Hub(cfg, owner_token=APP_OWNER_TOKEN)
+        with socket_dir() as base:
+            async with (
+                ws_endpoint(hub.websocket, base + "/ws") as connect_to,
+                _open_screen(connect_to) as (_s1, sid1),
+                _open_screen(connect_to) as (_s2, sid2),
+                connect_to("ws://localhost/v1/audio") as bridge_ws,
+            ):
+                assert sid1 != sid2
+                sess1 = next(s for s in hub.sessions if s.id == sid1)
+                sess2 = next(s for s in hub.sessions if s.id == sid2)
+
+                await bridge_ws.send(
+                    json.dumps(
+                        {
+                            "type": "audio.hello",
+                            "nonce": secrets.token_hex(16),
+                            "session_id": sid1,
+                        }
+                    )
+                )
+                ready = json.loads(await bridge_ws.recv())
+                assert ready["type"] == "audio.ready"
+                assert ready["session"] == sid1
+
+                await sess2.emit("say", text="wrong session reply")
+                await sess2.emit_media(3, b"\x01\x00" * 100)
+                await sess1.emit("say", text="hello laptop")
+                await sess1.emit_media(3, b"\x02\x00" * 120)
+
+                got_say = json.loads(await asyncio.wait_for(bridge_ws.recv(), timeout=2.0))
+                got_voice = await asyncio.wait_for(bridge_ws.recv(), timeout=2.0)
+                assert got_say == {
+                    "type": "audio.say",
+                    "text": "hello laptop",
+                    "session": sid1,
+                }
+                assert isinstance(got_voice, (bytes, bytearray))
+                kind, _ts, _seq = HEADER.unpack_from(got_voice)
+                assert kind == 3
+                assert got_voice[HEADER.size :] == b"\x02\x00" * 120
+
+    asyncio.run(run())
+
+
+def test_bridge_html_includes_voice_out_playback_and_tts():
+    html = bridge_html().decode("utf-8")
+    expected = ("voiceToggle", "audio.say", "playVoicePcm24k", "speechSynthesis")
+    for token in expected:
+        assert token in html, token
+    assert "stopVoicePlayback" in html
