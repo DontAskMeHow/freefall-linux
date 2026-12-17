@@ -6,7 +6,8 @@
 
 - **Выбор источника звука (`[audio]` / `--audio-source`)**: `client` (как в апстриме), `local` (локальный микрофон + `EnergyVAD`), `remote` (WS `/v1/audio` + страница `/bridge`), `off`.
 - **Постоянный Linux-клиент и режим `Drive`**: `freefall-linux --listen` держит подключение для голосовых/MCP задач, сохраняет Wayland `restore_token` в `~/.freefall/portal-restore-tokens.json`, отслеживает/отпускает зажатые клавиши (`XTest` и portal `RemoteDesktop`) и поддерживает управление с подтверждением `--mode drive --allow-drive`.
-- **Веб-мост микрофона `/bridge`**: без установки софта на ноутбук — открывается через SSH-туннель `http://localhost:8765/bridge`, поддерживает Push-to-Talk (`Space`/кнопка), Hands-free VAD, выбор микрофона и взаимную HMAC-SHA256 аутентификацию.
+- **Веб-мост микрофона `/bridge` и озвучка ответов**: без установки софта на ноутбук — открывается через SSH-туннель `http://localhost:8765/bridge`, поддерживает Push-to-Talk (`Space`/кнопка), Hands-free VAD, выбор микрофона, воспроизведение ответов (`audio.say` + `kind=3 voice_out`) и взаимную HMAC-SHA256 аутентификацию.
+- **CLI-мост и сборка `.deb`**: кросс-платформенная команда `freefall mic-bridge` (VAD/PTT + `--play-voice`) и скрипт сборки Debian-пакета [`packaging/linux/build-deb.sh`](packaging/linux/build-deb.sh).
 - **Локальный STT + Codex CLI (`chatgpt:default`)**: распознавание речи на устройстве без отправки аудио в облако и работа через авторизованный `codex login` (исправлен UPG-чек прав `umask 0002` на Ubuntu/Debian).
 - **Pre-build шаблоны**: [пример конфига](docs/examples/config-linux-remote.toml) и [systemd user unit](packaging/linux/freefall-brain.service).
 
@@ -42,7 +43,7 @@ export FREEFALL_AUDIO_TOKEN="$(python3 -c 'import secrets; print(secrets.token_h
 ssh -L 8765:127.0.0.1:8765 <linux-host> -N
 ```
 
-Откройте `http://localhost:8765/bridge`, введите токен, зажмите **Hold to Talk** (или включите **Hands-free VAD**) и произнесите команду.
+Откройте `http://localhost:8765/bridge`, введите токен, зажмите **Hold to Talk** (или включите **Hands-free VAD**) и произнесите команду — текстовые и голосовые ответы (`audio.say` / `voice_out`) прозвучат при включённой галочке **Speak replies**. Либо запустите CLI-мост на ноутбуке (`pip install '.[voice]'`): `freefall mic-bridge --url ws://localhost:8765/v1/audio --play-voice`. Сборка `.deb`: `./packaging/linux/build-deb.sh`.
 
 ## Безопасность
 

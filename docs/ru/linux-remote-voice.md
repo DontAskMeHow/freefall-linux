@@ -66,7 +66,14 @@ ssh -L 8765:127.0.0.1:8765 <linux-host> -N
 Режимы работы на странице:
 - **Hold to Talk**: удерживайте кнопку или `Space` во время речи; отпускание отправляет `audio.end`.
 - **Hands-free (VAD)**: автоматическая нарезка фраз по уровню сигнала и паузе `600 мс`.
+- **Speak replies (Voice / TTS)**: воспроизводит входящие аудиофреймы `kind=3` (`voice_out`) и озвучивает события `audio.say` через Web Speech API (при начале новой фразы или по `Esc` озвучка прерывается).
 - **`Esc`**: сброс текущего аудиобуфера (`audio.cancel`).
+
+Альтернатива браузеру на ноутбуке — CLI-мост `freefall mic-bridge` (при установленном `pip install '.[voice]'`):
+
+```bash
+freefall mic-bridge --url ws://localhost:8765/v1/audio --mode vad --play-voice
+```
 
 ## 4. Запуск клиента `freefall-linux --listen` и режим `Drive`
 
@@ -83,7 +90,7 @@ ssh -L 8765:127.0.0.1:8765 <linux-host> -N
 - На **Wayland** выбранный источник ScreenCast/RemoteDesktop сохраняется в `~/.freefall/portal-restore-tokens.json` (`0600`), чтобы диалог выбора монитора/окна не появлялся при каждом запуске (при устаревшем токене клиент очищает запись и переспрашивает; для захвата кадров с PipeWire бинарь собирается с `--features pipewire` и системными `libpipewire-0.3-dev clang`).
 - Для экстренной остановки в любой момент нажмите `Esc` дважды (X11) или назначенный GlobalShortcuts-шорткат (Wayland) — зажатые агентом клавиши и кнопки мыши автоматически отпускаются.
 
-## 5. Автозапуск через `systemd --user`
+## 5. Автозапуск через `systemd --user` и сборка `.deb`
 
 Шаблон юнита: [packaging/linux/freefall-brain.service](../../packaging/linux/freefall-brain.service).
 Поправьте путь `ExecStart` под ваш каталог с `.venv/bin/freefall` и скопируйте в `~/.config/systemd/user/freefall-brain.service`:
@@ -91,6 +98,12 @@ ssh -L 8765:127.0.0.1:8765 <linux-host> -N
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now freefall-brain
+```
+
+Для упаковки клиента `freefall-linux`, `.desktop`-файла, иконки и `freefall-brain.service` в Debian-пакет:
+
+```bash
+./packaging/linux/build-deb.sh --no-pipewire   # уберите флаг после установки libpipewire-0.3-dev и clang
 ```
 
 ## 6. Диагностика

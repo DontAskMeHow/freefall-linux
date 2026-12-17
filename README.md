@@ -60,7 +60,21 @@ On your laptop (forward port 8765 over SSH so `http://localhost:8765` is a secur
 ssh -L 8765:127.0.0.1:8765 <your-linux-host> -N
 ```
 
-Open `http://localhost:8765/bridge`, paste `FREEFALL_AUDIO_TOKEN` (if set), hold **Hold to Talk** (or enable **Hands-free VAD**), and speak. See [protocol/audio-bridge.md](protocol/audio-bridge.md) and [README.ru.md](README.ru.md).
+Open `http://localhost:8765/bridge`, paste `FREEFALL_AUDIO_TOKEN` (if set), hold **Hold to Talk** (or enable **Hands-free VAD**), and speak. Spoken/TTS replies (`audio.say` and `kind=3 voice_out`) play back automatically when **Speak replies** is checked.
+
+Or run the cross-platform CLI microphone bridge on a laptop with Python (`freefall[voice]`):
+
+```bash
+freefall mic-bridge --url ws://localhost:8765/v1/audio --mode vad --play-voice
+```
+
+To build a Debian/Ubuntu `.deb` package for the Linux client and systemd unit:
+
+```bash
+./packaging/linux/build-deb.sh        # add --no-pipewire if libpipewire-0.3-dev is not installed
+```
+
+See [protocol/audio-bridge.md](protocol/audio-bridge.md) and [README.ru.md](README.ru.md).
 
 ## Upstream Install (macOS & Source)
 
