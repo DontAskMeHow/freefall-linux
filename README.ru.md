@@ -1,10 +1,11 @@
 # Freefall Linux
 
-Форк [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT) с фокусом на **Linux (Wayland/X11)**, локальным распознаванием речи (`whisper:small` / `whisper:turbo`) и встроенным **веб-мостом микрофона (`/bridge`)** для управления рабочим столом Linux с микрофона ноутбука.
+Форк [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT) с фокусом на **Linux (Wayland/X11)**, локальным распознаванием речи (`whisper:small` / `whisper:turbo` / `parakeet:v3`), постоянным клиентом `freefall-linux --listen` и встроенным **веб-мостом микрофона (`/bridge`)** для управления рабочим столом Linux с микрофона ноутбука.
 
 ## Что добавлено в форке
 
 - **Выбор источника звука (`[audio]` / `--audio-source`)**: `client` (как в апстриме), `local` (локальный микрофон + `EnergyVAD`), `remote` (WS `/v1/audio` + страница `/bridge`), `off`.
+- **Постоянный Linux-клиент и режим `Drive`**: `freefall-linux --listen` держит подключение для голосовых/MCP задач, сохраняет Wayland `restore_token` в `~/.freefall/portal-restore-tokens.json`, отслеживает/отпускает зажатые клавиши (`XTest` и portal `RemoteDesktop`) и поддерживает управление с подтверждением `--mode drive --allow-drive`.
 - **Веб-мост микрофона `/bridge`**: без установки софта на ноутбук — открывается через SSH-туннель `http://localhost:8765/bridge`, поддерживает Push-to-Talk (`Space`/кнопка), Hands-free VAD, выбор микрофона и взаимную HMAC-SHA256 аутентификацию.
 - **Локальный STT + Codex CLI (`chatgpt:default`)**: распознавание речи на устройстве без отправки аудио в облако и работа через авторизованный `codex login` (исправлен UPG-чек прав `umask 0002` на Ubuntu/Debian).
 - **Pre-build шаблоны**: [пример конфига](docs/examples/config-linux-remote.toml) и [systemd user unit](packaging/linux/freefall-brain.service).
@@ -27,10 +28,12 @@ export FREEFALL_AUDIO_TOKEN="$(python3 -c 'import secrets; print(secrets.token_h
 .venv/bin/freefall serve --host 127.0.0.1 --port 8765 --audio-source remote
 ```
 
-Во втором терминале на Linux-хосте запустите клиент (для безопасного теста — с `--fake --mode dry-run`):
+Во втором терминале на Linux-хосте запустите постоянный клиент `--listen` (для безопасного теста — с `--fake --mode dry-run`, для реального ввода — `--mode drive --allow-drive`):
 
 ```bash
-./clients/target/debug/freefall-linux --fake --mode dry-run
+./clients/target/debug/freefall-linux --fake --listen --mode dry-run
+# реальный ввод (требует также drive_allowed = true в config.toml или owner-токен):
+# ./clients/target/debug/freefall-linux --listen --mode drive --allow-drive
 ```
 
 На ноутбуке пробросьте порт и откройте браузер:

@@ -15,6 +15,7 @@ stt_language = "ru"
 
 # Safe default: dry-run plans steps without injecting OS input
 dry_run = true
+# drive_allowed = true  # opt-in for --mode drive --allow-drive
 
 [audio]
 # client | local | remote | off

@@ -25,8 +25,8 @@
 Freefall is a voice and screen agent that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter, ChatGPT/Codex CLI, or a local model via Ollama / vLLM / LM Studio. **Freefall Linux** builds on `walidboulanouar/freefall` (`v0.3.0`, MIT) with a Linux-first workflow:
 
 - **Configurable audio source (`--audio-source client | local | remote | off`)** — speak from another machine (such as a laptop browser over an SSH tunnel at `/bridge`) while the brain and Linux screen client run on your desktop/workstation.
-- **On-device speech-to-text** — `whisper:small` / `whisper:turbo` via ONNX Runtime (`local-stt` extra), keeping your voice on your machine.
-- **Model-agnostic planning + deterministic safety gate** — dry-run by default, confirmations before destructive actions, Esc twice kill-switch.
+- **On-device speech-to-text** — `parakeet:v3` / `whisper:small` / `whisper:turbo` via ONNX Runtime (`local-stt` extra), keeping your voice on your machine.
+- **Persistent Linux client & Drive opt-in** — `freefall-linux --listen` keeps listening for voice/MCP tasks, persists Wayland `restore_token`s (`~/.freefall/portal-restore-tokens.json`), and supports pointer/keyboard control with explicit `--mode drive --allow-drive` consent.
 
 ## Quickstart (Linux + Remote Voice Bridge)
 
@@ -46,10 +46,12 @@ export FREEFALL_AUDIO_TOKEN="$(python3 -c 'import secrets; print(secrets.token_h
 .venv/bin/freefall serve --host 127.0.0.1 --port 8765 --audio-source remote --provider fake:demo --decider local
 ```
 
-In a second terminal on the Linux machine (use `--fake --mode dry-run` to test without a real desktop, or omit `--fake` on X11/Wayland):
+In a second terminal on the Linux machine, keep the client connected with `--listen` (use `--fake --mode dry-run` to test without a real desktop, or `--mode drive --allow-drive` when ready for real pointer/keyboard control):
 
 ```bash
-./clients/target/debug/freefall-linux --fake --mode dry-run
+./clients/target/debug/freefall-linux --listen --mode dry-run
+# or with real pointer/keyboard control (also requires drive_allowed = true or owner token):
+# ./clients/target/debug/freefall-linux --listen --mode drive --allow-drive
 ```
 
 On your laptop (forward port 8765 over SSH so `http://localhost:8765` is a secure browser context for `getUserMedia`):

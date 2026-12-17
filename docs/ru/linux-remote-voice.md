@@ -7,10 +7,10 @@
         │  SSH-туннель (-L 8765:127.0.0.1:8765)
         ▼  WS /v1/audio (PCM16 24 кГц моно, HMAC-SHA256)
 [Linux-хост] freefall serve --audio-source remote
-        │  локальный STT: whisper:small (ONNX CPU, аудио не покидает хост)
+        │  локальный STT: whisper:small / parakeet:v3 (ONNX CPU, аудио не покидает хост)
         │  planner + safety gate
         ▼  WS /v1/session
-[Linux-хост] freefall-linux (dry-run / guide / background)
+[Linux-хост] freefall-linux --listen (dry-run / guide / background / drive --allow-drive)
 ```
 
 ## 1. Установка зависимостей на Linux
@@ -36,9 +36,10 @@ cargo build --locked --manifest-path clients/Cargo.toml -p freefall-linux
 ```toml
 provider = "chatgpt:default"
 decider = "local"
-stt = "whisper:small"  # или "whisper:turbo" для более высокой точности
+stt = "whisper:small"  # также доступны "whisper:turbo" и "parakeet:v3"
 stt_language = "ru"
 dry_run = true
+# drive_allowed = true  # раскомментируйте только для --mode drive --allow-drive
 
 [audio]
 source = "remote"
@@ -67,7 +68,22 @@ ssh -L 8765:127.0.0.1:8765 <linux-host> -N
 - **Hands-free (VAD)**: автоматическая нарезка фраз по уровню сигнала и паузе `600 мс`.
 - **`Esc`**: сброс текущего аудиобуфера (`audio.cancel`).
 
-## 4. Автозапуск через `systemd --user`
+## 4. Запуск клиента `freefall-linux --listen` и режим `Drive`
+
+Для приёма голосовых задач с `/bridge` клиент должен работать постоянно с флагом `--listen`:
+
+```bash
+# безопасный просмотр планов без ввода (X11/Wayland)
+./clients/target/debug/freefall-linux --listen --mode dry-run
+
+# реальный ввод (только после opt-in drive_allowed = true и подтверждения yes)
+./clients/target/debug/freefall-linux --listen --mode drive --allow-drive
+```
+
+- На **Wayland** выбранный источник ScreenCast/RemoteDesktop сохраняется в `~/.freefall/portal-restore-tokens.json` (`0600`), чтобы диалог выбора монитора/окна не появлялся при каждом запуске (при устаревшем токене клиент очищает запись и переспрашивает; для захвата кадров с PipeWire бинарь собирается с `--features pipewire` и системными `libpipewire-0.3-dev clang`).
+- Для экстренной остановки в любой момент нажмите `Esc` дважды (X11) или назначенный GlobalShortcuts-шорткат (Wayland) — зажатые агентом клавиши и кнопки мыши автоматически отпускаются.
+
+## 5. Автозапуск через `systemd --user`
 
 Шаблон юнита: [packaging/linux/freefall-brain.service](../../packaging/linux/freefall-brain.service).
 Поправьте путь `ExecStart` под ваш каталог с `.venv/bin/freefall` и скопируйте в `~/.config/systemd/user/freefall-brain.service`:
@@ -77,7 +93,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now freefall-brain
 ```
 
-## 5. Диагностика
+## 6. Диагностика
 
 - Страница `/bridge` отвечает `404`: сервер запущен без `--audio-source remote` (или в `config.toml` не указано `[audio] source = "remote"`).
 - Ошибка `no_screen_client`: к brain не подключён ни один экранный клиент (`freefall-linux`).
