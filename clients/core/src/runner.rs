@@ -175,6 +175,9 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// True when the OS wrapper already ran `confirm_drive` before opening
+    /// interactive OS capture dialogs (e.g. Wayland portal).
+    pub drive_confirmed: bool,
 }
 
 impl RunHooks {
@@ -186,6 +189,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            drive_confirmed: false,
         }
     }
 }
@@ -228,7 +232,9 @@ pub fn run_with_output(
         if !a.allow_drive {
             return Err("drive mode controls your pointer and keyboard: add --allow-drive to confirm".into());
         }
-        if let Some(gate) = &mut hooks.consent {
+        if !hooks.drive_confirmed
+            && let Some(gate) = &mut hooks.consent
+        {
             gate.confirm_drive(&mut output)?;
         }
         cfg.drive_consent = true;

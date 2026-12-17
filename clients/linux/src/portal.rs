@@ -155,6 +155,14 @@ fn default_tokens_path() -> Option<PathBuf> {
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     if dir.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
         return Ok(());
     }
     #[cfg(unix)]
@@ -606,6 +614,17 @@ mod tests {
         assert_eq!(store.load("remotedesktop-window"), None);
         store.save("screencast-window", "tok-3").unwrap();
         assert_eq!(store.load("screencast-window").as_deref(), Some("tok-3"));
+
+        // An existing too-permissive directory is tightened to 0700 on save.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = path.parent().unwrap();
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            store.save("screencast-window", "tok-4").unwrap();
+            let dir_mode = std::fs::metadata(parent).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o077, 0);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -152,7 +152,17 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
 }
 
 /// Run against the brain with the real Linux backends.
-pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
+    let mut gate = Gate::terminal(a.yes).sharing(disclosure(a));
+    let active_run = a.text.is_some() || a.listen;
+    let mut drive_confirmed = false;
+    if a.mode == Mode::Drive && active_run {
+        if !a.allow_drive {
+            return Err("drive mode controls your pointer and keyboard: add --allow-drive to confirm".into());
+        }
+        gate.confirm_drive(&mut output)?;
+        drive_confirmed = true;
+    }
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let hooks = RunHooks {
@@ -160,8 +170,9 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
-        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        consent: Some(gate),
         owner_token: None,
+        drive_confirmed,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }

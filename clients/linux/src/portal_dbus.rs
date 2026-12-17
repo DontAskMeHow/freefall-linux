@@ -205,16 +205,19 @@ impl Portal {
             self.select_sources(&handle, private, true, false, None)
                 .or_else(|_| self.select_sources(&handle, private, false, false, None))?;
         } else {
-            let mut src_res = self.select_sources(&handle, private, true, true, stored.as_deref());
+            // Keep valid restore_token while falling back off CURSOR_EMBEDDED.
+            let mut src_res = self
+                .select_sources(&handle, private, true, true, stored.as_deref())
+                .or_else(|_| self.select_sources(&handle, private, false, true, stored.as_deref()));
             if src_res.is_err() && stored.is_some() {
                 let _ = store.remove(key);
-                src_res = self.select_sources(&handle, private, true, true, None);
+                src_res = self
+                    .select_sources(&handle, private, true, true, None)
+                    .or_else(|_| self.select_sources(&handle, private, false, true, None));
             }
             if src_res.is_err() {
-                // Some backends do not offer an embedded cursor or persist_mode.
-                src_res = self
-                    .select_sources(&handle, private, false, true, None)
-                    .or_else(|_| self.select_sources(&handle, private, false, false, None));
+                // Older backends without persist_mode.
+                src_res = self.select_sources(&handle, private, false, false, None);
             }
             src_res?;
         }
