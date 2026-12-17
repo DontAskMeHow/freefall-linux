@@ -25,7 +25,7 @@
 Freefall is a voice and screen agent that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter, ChatGPT/Codex CLI, or a local model via Ollama / vLLM / LM Studio. **Freefall Linux** builds on `walidboulanouar/freefall` (`v0.3.0`, MIT) with a Linux-first workflow:
 
 - **Configurable audio source (`--audio-source client | local | remote | off`)** — speak from another machine (such as a laptop browser over an SSH tunnel at `/bridge`) while the brain and Linux screen client run on your desktop/workstation.
-- **On-device speech-to-text** — `parakeet:v3` / `whisper` via ONNX Runtime (`local-stt` extra), keeping your voice on your machine.
+- **On-device speech-to-text** — `whisper:small` / `whisper:turbo` via ONNX Runtime (`local-stt` extra), keeping your voice on your machine.
 - **Model-agnostic planning + deterministic safety gate** — dry-run by default, confirmations before destructive actions, Esc twice kill-switch.
 
 ## Quickstart (Linux + Remote Voice Bridge)
@@ -38,8 +38,8 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e '.[dev,local-stt]'
 cargo build --locked --manifest-path clients/Cargo.toml -p freefall-linux
 
-# Optional: download on-device speech model (no API key needed)
-.venv/bin/freefall speech-model install parakeet:v3
+# Optional: download on-device speech model (no API key needed; or whisper:turbo for higher accuracy)
+.venv/bin/freefall speech-model install whisper:small
 
 # Start the brain with remote browser mic bridge
 export FREEFALL_AUDIO_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"

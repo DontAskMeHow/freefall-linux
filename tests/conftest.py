@@ -89,6 +89,15 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _no_real_user_config(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Tests never read the developer's real ~/.config/freefall/config.toml."""
+    from freefall import config
+
+    absent = tmp_path_factory.mktemp("user-config") / "config.toml"
+    monkeypatch.setattr(config, "CONFIG_PATHS", [absent, config.CWD_CONFIG])
+
+
+@pytest.fixture(autouse=True)
 def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
     """A live brain takes the acting lock (safety/acting.py): each test gets
     its own, never the one in the real home folder."""

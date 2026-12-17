@@ -1,0 +1,24 @@
+# Example Freefall Linux configuration for remote laptop microphone + local STT
+# Copy to ~/.config/freefall/config.toml
+
+# Planner: ChatGPT via your signed-in Codex CLI (`codex login`), or:
+#   provider = "openrouter:anthropic/claude-haiku-5.5"
+#   provider = "openai-compatible:qwen3.5"
+provider = "chatgpt:default"
+
+# Safety checker: offline deterministic/local gate, or a fast model
+decider = "local"
+
+# Speech-to-text on this machine (no audio leaves the host; whisper:turbo for higher accuracy)
+stt = "whisper:small"
+stt_language = "ru"
+
+# Safe default: dry-run plans steps without injecting OS input
+dry_run = true
+
+[audio]
+# client | local | remote | off
+source = "remote"
+device = "default"
+# Env var name holding the /v1/audio HMAC token (never store secrets in TOML)
+token_env = "FREEFALL_AUDIO_TOKEN"

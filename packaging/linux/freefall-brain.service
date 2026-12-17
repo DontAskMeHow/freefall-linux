@@ -1,0 +1,14 @@
+[Unit]
+Description=Freefall Linux Brain (Remote Audio Bridge)
+After=network-online.target graphical-session.target
+
+[Service]
+Type=simple
+# Set FREEFALL_AUDIO_TOKEN in ~/.config/freefall/brain.env (0600) if binding beyond loopback
+EnvironmentFile=-%h/.config/freefall/brain.env
+ExecStart=%h/.local/share/freefall-linux/.venv/bin/freefall serve --host 127.0.0.1 --port 8765 --audio-source remote
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
