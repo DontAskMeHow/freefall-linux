@@ -424,6 +424,14 @@ class Session:
                     allow_nan=False,
                 )
             )
+        if kind == "say" and data.get("text"):
+            self._notify_audio(
+                {
+                    "type": "audio.say",
+                    "text": str(data["text"]),
+                    "session": self.id,
+                }
+            )
         if kind == "error" and data.get("code") in _AUDIO_ERROR_CODES:
             self._notify_audio(
                 {
@@ -436,9 +444,14 @@ class Session:
 
     async def emit_media(self, kind, payload):
         """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
-        if self.ws is not None and payload:
-            self.media_seq += 1
-            await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
+        if not payload:
+            return
+        self.media_seq += 1
+        frame = HEADER.pack(kind, self.clock.now(), self.media_seq) + payload
+        if self.ws is not None:
+            await self.ws.send(frame)
+        if kind == 3:
+            self._notify_audio({"type": "_binary_voice", "frame": frame, "session": self.id})
 
     async def label(self, value):
         if value in ("Paused", "Listening"):

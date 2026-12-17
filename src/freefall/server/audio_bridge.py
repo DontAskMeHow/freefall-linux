@@ -28,7 +28,7 @@ AUDIO_BRIDGE_ROLE = b"freefall audio bridge\n"
 AUDIO_BRAIN_ROLE = b"freefall audio brain\n"
 AUDIO_RATE = 24000
 HANDSHAKE_TIMEOUT_S = 10.0
-MAX_BRIDGE_QUEUE = 64
+MAX_BRIDGE_QUEUE = 128
 _BRIDGE_HTML_PATH = Path(__file__).with_name("bridge.html")
 
 
@@ -206,6 +206,11 @@ def _session_error_message(code: str) -> str:
 async def _send_loop(ws: Any, queue: asyncio.Queue[dict[str, Any]]) -> None:
     while True:
         event = await queue.get()
+        if event.get("type") == "_binary_voice":
+            frame = event.get("frame")
+            if isinstance(frame, (bytes, bytearray)):
+                await ws.send(bytes(frame))
+            continue
         await ws.send(json.dumps(event, allow_nan=False))
 
 

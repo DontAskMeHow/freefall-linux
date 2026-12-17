@@ -158,6 +158,13 @@
     <button id="pttBtn" class="ptt" type="button" disabled>Hold to Talk (or hold Space)</button>
     <div class="meter-wrap"><div id="meterBar" class="meter-bar"></div></div>
 
+    <div class="row">
+      <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;">
+        <input id="voiceToggle" type="checkbox" checked style="width:auto;">
+        Speak replies (Voice / TTS)
+      </label>
+    </div>
+
     <p class="hint">Audio streams 24 kHz mono PCM16 to <code>/v1/audio</code>. Press <kbd>Esc</kbd> to cancel current speech buffer.</p>
     <div id="logBox" class="log" aria-live="polite"></div>
   </main>
@@ -177,6 +184,7 @@
       const pttBtn = document.getElementById("pttBtn");
       const meterBar = document.getElementById("meterBar");
       const logBox = document.getElementById("logBox");
+      const voiceToggle = document.getElementById("voiceToggle");
 
       let ws = null;
       let bridgeReady = false;
@@ -190,6 +198,8 @@
       let vadOpen = false;
       let lastSpeechAt = 0;
       let spaceHeld = false;
+      let nextPlayAt = 0;
+      let activeSources = [];
 
       function addLog(msg) {
         const line = document.createElement("div");
@@ -280,6 +290,7 @@
           if (db >= thresh) {
             if (!vadOpen) {
               vadOpen = true;
+              stopVoicePlayback();
               pttBtn.classList.add("recording");
               pttBtn.textContent = "Listening (VAD active)...";
             }
@@ -387,6 +398,52 @@
         }
       }
 
+      function stopVoicePlayback() {
+        for (const src of activeSources) {
+          try { src.stop(); } catch {}
+        }
+        activeSources = [];
+        nextPlayAt = 0;
+        if ("speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+        }
+      }
+
+      function playVoicePcm24k(buffer) {
+        if (!voiceToggle.checked || !audioCtx || buffer.byteLength <= 13) return;
+        const header = new DataView(buffer);
+        if (header.getUint8(0) !== 3) return;
+        const pcmLen = buffer.byteLength - 13;
+        if (pcmLen < 2) return;
+        const alignedLen = pcmLen - (pcmLen % 2);
+        const rawView = new DataView(buffer, 13, alignedLen);
+        const count = alignedLen / 2;
+        const floats = new Float32Array(count);
+        for (let i = 0; i < count; i++) {
+          floats[i] = rawView.getInt16(i * 2, true) / 32768;
+        }
+        const audioBuf = audioCtx.createBuffer(1, count, TARGET_RATE);
+        audioBuf.copyToChannel(floats, 0);
+        const src = audioCtx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(audioCtx.destination);
+        const startAt = Math.max(audioCtx.currentTime + 0.01, nextPlayAt);
+        nextPlayAt = startAt + audioBuf.duration;
+        activeSources.push(src);
+        src.onended = () => {
+          activeSources = activeSources.filter(s => s !== src);
+        };
+        src.start(startAt);
+      }
+
+      function speakReply(text) {
+        addLog(`Agent: ${text}`);
+        if (voiceToggle.checked && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+          window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+        }
+      }
+
       function applyState(state, label) {
         if (state === "listening") setBadge(label || "Listening", "ok");
         else if (state === "thinking") setBadge(label || "Thinking", "think");
@@ -427,6 +484,10 @@
         };
 
         socket.onmessage = async ev => {
+          if (ev.data instanceof ArrayBuffer) {
+            playVoicePcm24k(ev.data);
+            return;
+          }
           if (typeof ev.data !== "string") return;
           let msg;
           try {
@@ -452,6 +513,8 @@
             addLog(`Connected (rate=${msg.rate} Hz, session=${msg.session || "none"})`);
           } else if (msg.type === "audio.state") {
             applyState(msg.state, msg.label);
+          } else if (msg.type === "audio.say") {
+            if (msg.text) speakReply(msg.text);
           } else if (msg.type === "audio.error") {
             setBadge(msg.code || "Error", "err");
             addLog(`Error (${msg.code}): ${msg.message}`);
@@ -461,6 +524,7 @@
         socket.onclose = ev => {
           bridgeReady = false;
           ws = null;
+          stopVoicePlayback();
           stopCapture();
           pttBtn.disabled = true;
           pttBtn.classList.remove("recording");
@@ -479,6 +543,7 @@
 
       function beginTalk() {
         if (!bridgeReady || !ws || ws.readyState !== WebSocket.OPEN || modeSelect.value !== "ptt" || recording) return;
+        stopVoicePlayback();
         recording = true;
         pttBtn.classList.add("recording");
         pttBtn.textContent = "Recording... Release to send";
@@ -513,6 +578,9 @@
         pttBtn.textContent = isVad ? "Hands-free VAD armed" : "Hold to Talk (or hold Space)";
       });
       vadThresh.addEventListener("input", () => { vadVal.textContent = vadThresh.value; });
+      voiceToggle.addEventListener("change", () => {
+        if (!voiceToggle.checked) stopVoicePlayback();
+      });
 
       pttBtn.addEventListener("pointerdown", e => {
         e.preventDefault();
@@ -529,6 +597,7 @@
           spaceHeld = true;
           beginTalk();
         } else if (e.code === "Escape" && bridgeReady && ws && ws.readyState === WebSocket.OPEN) {
+          stopVoicePlayback();
           recording = false;
           vadOpen = false;
           pttBtn.classList.remove("recording");

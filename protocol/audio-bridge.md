@@ -53,14 +53,14 @@ Brain response:
 }
 ```
 
-## 4. Binary Audio Frames (Client -> Brain)
+## 4. Binary Audio Frames (Client <-> Brain)
 
 Same 13-byte big-endian header (`>BdI`) as `/v1/session` media frames:
 
-- Byte `0`: `uint8` kind = `2` (`audio_in`). Any other kind (e.g. `1`) is rejected with `audio.error` (`code = "bad_frame"`).
+- **Client -> Brain** (`kind = 2`, `audio_in`): raw mono PCM16LE microphone audio at `24000` Hz (even byte length). Any other client-sent kind (e.g. `1`) is rejected with `audio.error` (`code = "bad_frame"`).
+- **Brain -> Client** (`kind = 3`, `voice_out`): agent spoken reply audio as raw mono PCM16LE at `24000` Hz (forwarded in Live/audio-output mode to matching bridge clients).
 - Bytes `1..8`: `float64` timestamp in seconds (`>= 0`, finite).
 - Bytes `9..12`: `uint32` sequence number.
-- Bytes `13..`: raw mono PCM16LE audio at `24000` Hz (even byte length).
 
 Note: raw PCM bytes are never logged.
 
@@ -73,6 +73,7 @@ Client -> Brain:
 
 Brain -> Client:
 - `{"type": "audio.state", "state": "listening" | "thinking" | "paused" | "busy" | "no_screen_client", "label": "...", "session": "s_..." | null}`
+- `{"type": "audio.say", "text": "...", "session": "s_..."}`: spoken/text reply emitted by `say` (rendered in `/bridge` log + browser `speechSynthesis` when enabled, or printed by `freefall mic-bridge`).
 - `{"type": "audio.error", "code": "...", "message": "..."}` — common codes: `no_screen_client`, `ambiguous_session`, `unknown_session`, `audio`, `audio_busy`, `audio_empty`, `missing_key`, `bad_frame`, `bad_pcm`, `bad_event`.
 
 ## 6. HTTP Endpoints (when `[audio] source = "remote"`)
